@@ -38,7 +38,8 @@ type Spec struct {
 	Command string // shell command; empty serves Dir as a static site
 	Port    int
 	Env     []string  // extra KEY=VALUE pairs
-	Log     io.Writer // stdout and stderr; nil discards
+	Log     io.Writer // stdout (and stderr, unless Stderr is set); nil discards
+	Stderr  io.Writer
 }
 
 // Start launches an instance. It does not wait for the app to be ready; use
@@ -83,6 +84,9 @@ func startProcess(spec Spec) (*process, error) {
 	cmd.Dir = spec.Dir
 	cmd.Env = Env(append([]string{fmt.Sprintf("PORT=%d", spec.Port)}, spec.Env...)...)
 	cmd.Stdout, cmd.Stderr = spec.Log, spec.Log
+	if spec.Stderr != nil {
+		cmd.Stderr = spec.Stderr
+	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true} // own process group
 	// If the main process exits while a child still holds its output open,
 	// stop waiting for that output after a moment.

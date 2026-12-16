@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +18,8 @@ type Secrets struct {
 	// InternalToken authenticates the router to the control plane, for
 	// permission checks, the routing table and minting CLI tokens.
 	InternalToken string `json:"internal_token"`
+	// MasterKey wraps each app's secrets key (envelope encryption, M3).
+	MasterKey []byte `json:"master_key,omitempty"`
 }
 
 const secretsFile = "secrets.json"
@@ -25,10 +28,20 @@ const secretsFile = "secrets.json"
 // by its owner only) with fresh random values if it does not exist.
 func LoadOrCreateSecrets(dir string) (*Secrets, error) {
 	s, err := LoadSecrets(dir)
+	if err == nil && len(s.MasterKey) == 0 {
+		// A file from before M3: add a master key, written atomically.
+		s.MasterKey = randomKey()
+		raw, _ := json.MarshalIndent(s, "", "  ")
+		tmp := filepath.Join(dir, secretsFile+".tmp")
+		if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+			return nil, err
+		}
+		return s, os.Rename(tmp, filepath.Join(dir, secretsFile))
+	}
 	if !errors.Is(err, os.ErrNotExist) {
 		return s, err
 	}
-	s = &Secrets{SessionKey: []byte(RandomString(32)), InternalToken: "hvi_" + RandomString(32)}
+	s = &Secrets{SessionKey: []byte(RandomString(32)), InternalToken: "hvi_" + RandomString(32), MasterKey: randomKey()}
 	raw, _ := json.MarshalIndent(s, "", "  ")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
@@ -46,6 +59,14 @@ func LoadOrCreateSecrets(dir string) (*Secrets, error) {
 		return nil, err
 	}
 	return s, f.Close()
+}
+
+func randomKey() []byte {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		panic(err)
+	}
+	return b
 }
 
 // LoadSecrets reads dir/secrets.json.

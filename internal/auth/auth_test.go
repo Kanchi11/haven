@@ -354,3 +354,20 @@ func TestSignValue(t *testing.T) {
 		t.Error("session token accepted as a value token")
 	}
 }
+
+func TestOldSecretsFileGetsMasterKey(t *testing.T) {
+	dir := t.TempDir()
+	old, _ := json.Marshal(map[string]any{"session_key": []byte(strings.Repeat("s", 32)), "internal_token": "hvi_x"})
+	os.WriteFile(filepath.Join(dir, secretsFile), old, 0o600)
+	s, err := LoadOrCreateSecrets(dir)
+	if err != nil || len(s.MasterKey) != 32 || s.InternalToken != "hvi_x" {
+		t.Fatalf("upgrade: %+v %v", s, err)
+	}
+	again, _ := LoadOrCreateSecrets(dir)
+	if string(again.MasterKey) != string(s.MasterKey) {
+		t.Fatal("master key changed on the next load")
+	}
+	if st, _ := os.Stat(filepath.Join(dir, secretsFile)); st.Mode().Perm() != 0o600 {
+		t.Fatalf("mode after upgrade: %v", st.Mode().Perm())
+	}
+}

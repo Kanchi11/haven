@@ -64,6 +64,7 @@ func (s *Server) Handler() http.Handler {
 			writeError(w, err)
 			return
 		}
+		s.auditf("_platform", email, "app.deleted", "%s", app)
 		s.cfg.Log.Info("app deleted", "app", app, "by", email)
 		w.WriteHeader(http.StatusNoContent)
 	}))
@@ -98,23 +99,10 @@ func (s *Server) Handler() http.Handler {
 		w.Header().Set("X-Log-Offset", strconv.FormatInt(next, 10))
 		w.Write(b)
 	}))
-	mux.HandleFunc("GET /v1/apps/{app}/logs", s.user(func(w http.ResponseWriter, r *http.Request, email string) {
-		app := r.PathValue("app")
-		if !s.allow(w, email, app, "deploy") {
-			return
-		}
-		tail, err := strconv.ParseInt(r.URL.Query().Get("tail"), 10, 64)
-		if err != nil || tail <= 0 {
-			tail = 64 << 10
-		}
-		b, err := s.AppLog(app, min(tail, 1<<20))
-		if err != nil {
-			writeError(w, err)
-			return
-		}
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		w.Write(b)
-	}))
+	mux.HandleFunc("GET /v1/apps/{app}/logs", s.user(s.handleLogs))
+	mux.HandleFunc("GET /v1/apps/{app}/audit", s.user(s.handleAudit))
+	mux.HandleFunc("GET /v1/apps/{app}/secrets", s.user(s.handleGetSecrets))
+	mux.HandleFunc("POST /v1/apps/{app}/secrets", s.user(s.handleSetSecrets))
 	mux.HandleFunc("GET /v1/apps/{app}/access", s.user(s.handleGetAccess))
 	mux.HandleFunc("POST /v1/apps/{app}/access", s.user(s.handleChangeAccess))
 
@@ -168,6 +156,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request, email stri
 		writeError(w, err)
 		return
 	}
+	s.auditf(app, email, "deploy.started", "release %s", id)
 	writeJSON(w, http.StatusAccepted, map[string]any{"release": rel, "url": s.URL(app)})
 }
 

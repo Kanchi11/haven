@@ -29,7 +29,7 @@ Every app is treated as hostile: gVisor sandbox per app, cgroup limits, default-
 | M0 ✓ | Foundations: repo, CI, local dev, router core | Router proxies by hostname |
 | M1 ✓ | Deploy one app on one machine | `haven deploy .` serves a Flask app |
 | M2 ✓ | Login and sharing | Sam can open the app, a stranger cannot |
-| M3 | App services: database, storage, secrets, logs | A to-do app that knows who added what |
+| M3 ✓ | App services: database, storage, secrets, logs | A to-do app that knows who added what |
 | M4 | Many machines: control plane, node agents, scheduler, sleep and wake | Kill a worker mid-request; apps move |
 | M5 | Isolation and safety | A malicious app cannot reach the metadata endpoint or a neighbour |
 | M6 | Cloud and operations: Terraform on AWS, TLS, CI/CD, tracing, load tests | One command builds the platform on AWS |

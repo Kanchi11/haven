@@ -29,8 +29,10 @@ import (
 	"github.com/Kanchi11/haven/internal/auth"
 	"github.com/Kanchi11/haven/internal/authz"
 	"github.com/Kanchi11/haven/internal/detect"
+	"github.com/Kanchi11/haven/internal/logstore"
 	"github.com/Kanchi11/haven/internal/runtime"
 	"github.com/Kanchi11/haven/internal/store"
+	"github.com/Kanchi11/haven/internal/vault"
 )
 
 // Config configures a Server.
@@ -70,7 +72,7 @@ func (c *Config) defaults() {
 type running struct {
 	release  string
 	inst     runtime.Instance
-	log      *os.File
+	closeLog func() // flushes the app's last partial line
 	started  time.Time
 	restarts int       // consecutive crashes
 	retryAt  time.Time // earliest restart after a crash
@@ -85,6 +87,10 @@ type Server struct {
 
 	authz    *authz.Engine
 	tuplesMu sync.Mutex // serialises permission writes and their saving
+
+	vault *vault.Vault
+	logs  *logstore.Store // each app's output
+	audit *logstore.Store // who did what, per app, plus "_platform" for all
 
 	mu      sync.Mutex
 	running map[string]*running // by app
@@ -133,9 +139,22 @@ func New(cfg Config) (*Server, error) {
 	if _, err := engine.Write(saved, nil); err != nil {
 		return nil, fmt.Errorf("saved permissions do not fit the schema: %w", err)
 	}
+	v, err := vault.New(secrets.MasterKey)
+	if err != nil {
+		return nil, err
+	}
+	logs, err := logstore.Open(filepath.Join(cfg.DataDir, "logs"), logstore.DefaultLimits)
+	if err != nil {
+		return nil, err
+	}
+	audit, err := logstore.Open(filepath.Join(cfg.DataDir, "audit"),
+		logstore.Limits{SegmentBytes: 8 << 20, MaxBytes: 256 << 20, MaxLine: 4 << 10})
+	if err != nil {
+		return nil, err
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Server{
-		cfg: cfg, store: st, secrets: secrets, authz: engine,
+		cfg: cfg, store: st, secrets: secrets, authz: engine, vault: v, logs: logs, audit: audit,
 		running: map[string]*running{}, locks: map[string]*sync.Mutex{},
 		routesChanged: make(chan struct{}),
 		epoch:         newEpoch(),
@@ -163,6 +182,8 @@ func (s *Server) Close() {
 		delete(s.running, app)
 	}
 	stops.Wait()
+	s.logs.Close()
+	s.audit.Close()
 }
 
 func (s *Server) appLock(app string) *sync.Mutex {
@@ -304,20 +325,33 @@ func (s *Server) deploy(app, id string) {
 		return
 	}
 
-	// Swap: the new instance answers, so make it current and publish the
-	// route. The old one keeps serving until the router has switched.
+	if err := s.swapIn(app, id, r); err != nil {
+		s.fail(id, say, err)
+		return
+	}
+	say("Live at %s", s.URL(app))
+	s.auditf(app, "", "deploy.live", "release %s is live", id)
+	s.prune(app)
+}
+
+// swapIn makes instance r (of release id) the one serving app: record it as
+// current, publish the route, and stop the old instance once the router has
+// switched. The caller holds the app's lock.
+func (s *Server) swapIn(app, id string, r *running) error {
 	s.mu.Lock()
 	old := s.running[app]
 	s.running[app] = r
 	s.mu.Unlock()
-	err = s.store.Update(func(st *store.State) error {
+	err := s.store.Update(func(st *store.State) error {
 		a := st.Apps[app]
 		if prev := st.Releases[a.Current]; prev != nil && prev.ID != id {
 			prev.Status = store.Superseded
 		}
 		a.Current = id
 		rel := st.Releases[id]
-		rel.Status, rel.Finished = store.Live, time.Now()
+		if rel.Status != store.Live {
+			rel.Status, rel.Finished = store.Live, time.Now()
+		}
 		return nil
 	})
 	if err != nil {
@@ -325,11 +359,9 @@ func (s *Server) deploy(app, id string) {
 		s.running[app] = old
 		s.mu.Unlock()
 		s.stopInstance(r)
-		s.fail(id, say, err)
-		return
+		return err
 	}
 	s.publishRoutes()
-	say("Live at %s", s.URL(app))
 	if old != nil {
 		s.wg.Add(1)
 		go func() {
@@ -338,12 +370,42 @@ func (s *Server) deploy(app, id string) {
 			s.stopInstance(old)
 		}()
 	}
-	s.prune(app)
+	return nil
+}
+
+// Restart starts a fresh instance of the current release (to pick up new
+// secrets) and swaps it in without downtime. An app not running yet is left
+// to the reconciler.
+func (s *Server) Restart(app string) error {
+	lock := s.appLock(app)
+	lock.Lock()
+	defer lock.Unlock()
+	var current string
+	var plan *detect.Plan
+	s.store.View(func(st *store.State) {
+		if a := st.Apps[app]; a != nil {
+			current = a.Current
+			if r := st.Releases[current]; r != nil {
+				plan = r.Plan
+			}
+		}
+	})
+	if current == "" || plan == nil {
+		return nil
+	}
+	r, err := s.startInstance(app, current, *plan)
+	if err != nil {
+		return err
+	}
+	return s.swapIn(app, current, r)
 }
 
 func (s *Server) fail(id string, say func(string, ...any), err error) {
 	if say != nil {
 		say("Deploy failed: %v", err)
+	}
+	if rel, e := s.releaseByID(id); e == nil {
+		s.auditf(rel.App, "", "deploy.failed", "release %s: %v", id, err)
 	}
 	s.cfg.Log.Warn("deploy failed", "release", id, "err", err)
 	_ = s.setRelease(id, func(r *store.Release) {
@@ -362,23 +424,46 @@ func (s *Server) setRelease(id string, fn func(*store.Release)) error {
 	})
 }
 
-// startInstance starts a release and waits until it answers HTTP.
+// DataDir is an app's persistent folder: it survives redeploys and is
+// deleted with the app.
+func (s *Server) DataDir(app string) string { return filepath.Join(s.appDir(app), "data") }
+
+// startInstance starts a release with the app's secrets and data folder and
+// waits until it answers HTTP. Output goes to the app's log, with secret
+// values redacted.
 func (s *Server) startInstance(app, id string, plan detect.Plan) (*running, error) {
 	port, err := runtime.FreePort()
 	if err != nil {
 		return nil, err
 	}
-	logf, err := os.OpenFile(filepath.Join(s.releaseDir(app, id), "app.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	secrets, err := s.secretValues(app)
+	if err != nil {
+		return nil, fmt.Errorf("reading secrets: %w", err)
+	}
+	data := s.DataDir(app)
+	if err := os.MkdirAll(data, 0o700); err != nil {
+		return nil, err
+	}
+	log, err := s.logs.Log(app)
 	if err != nil {
 		return nil, err
 	}
-	fmt.Fprintf(logf, "---- %s starting release %s on port %d\n", time.Now().Format(time.RFC3339), id, port)
+	log.Append(time.Now(), logstore.System, id, fmt.Sprintf("starting release %s on port %d", id, port))
+	stdout := logstore.NewLineWriter(log, logstore.Stdout, id, secrets)
+	stderr := logstore.NewLineWriter(log, logstore.Stderr, id, secrets)
+	closeLog := func() { stdout.Close(); stderr.Close(); log.Flush() }
+
+	env := []string{"HAVEN_APP=" + app, "HAVEN_RELEASE=" + id, "HAVEN_URL=" + s.URL(app),
+		"HAVEN_DATA_DIR=" + data, "HAVEN_SQLITE_PATH=" + filepath.Join(data, "app.db")}
+	for name, value := range secrets {
+		env = append(env, name+"="+value)
+	}
 	inst, err := runtime.Start(runtime.Spec{
-		Dir: filepath.Join(s.releaseDir(app, id), "src"), Command: plan.Start, Port: port, Log: logf,
-		Env: []string{"HAVEN_APP=" + app, "HAVEN_RELEASE=" + id, "HAVEN_URL=" + s.URL(app)},
+		Dir: filepath.Join(s.releaseDir(app, id), "src"), Command: plan.Start, Port: port,
+		Log: stdout, Stderr: stderr, Env: env,
 	})
 	if err != nil {
-		logf.Close()
+		closeLog()
 		return nil, err
 	}
 	ctx, cancel := context.WithTimeout(s.ctx, s.cfg.StartTimeout)
@@ -387,17 +472,19 @@ func (s *Server) startInstance(app, id string, plan detect.Plan) (*running, erro
 		stopCtx, c := context.WithTimeout(context.Background(), 5*time.Second)
 		inst.Stop(stopCtx)
 		c()
-		logf.Close()
+		closeLog()
 		return nil, fmt.Errorf("%w (see: haven logs %s)", err, app)
 	}
-	return &running{release: id, inst: inst, log: logf, started: time.Now()}, nil
+	return &running{release: id, inst: inst, closeLog: closeLog, started: time.Now()}, nil
 }
 
 func (s *Server) stopInstance(r *running) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_ = r.inst.Stop(ctx)
-	r.log.Close()
+	if r.closeLog != nil {
+		r.closeLog()
+	}
 }
 
 // prune deletes the folders of all but the newest KeepReleases releases that
@@ -436,6 +523,7 @@ func (s *Server) DeleteApp(app string) error {
 			return store.ErrNotFound
 		}
 		delete(st.Apps, app)
+		delete(st.Secrets, app)
 		for id, r := range st.Releases {
 			if r.App == app {
 				delete(st.Releases, id)
@@ -463,6 +551,10 @@ func (s *Server) DeleteApp(app string) error {
 	if err := s.writeTuples(nil, remove); err != nil {
 		return err
 	}
+	// The app's own audit trail goes with it, so whoever takes the name next
+	// cannot read it; the platform audit log keeps a record of the deletion.
+	s.logs.Remove(app)
+	s.audit.Remove(app)
 	return os.RemoveAll(s.appDir(app))
 }
 
@@ -533,7 +625,12 @@ func (s *Server) reconcileApp(app, release string, plan detect.Plan) {
 		retryAt := r.retryAt
 		s.mu.Unlock()
 		if justCrashed {
-			r.log.Close()
+			if r.closeLog != nil {
+				r.closeLog()
+			}
+			if l, err := s.logs.Log(app); err == nil {
+				l.Append(time.Now(), logstore.System, release, fmt.Sprintf("app exited: %v; restarting in %s", r.inst.Err(), backoff(restarts)))
+			}
 			s.cfg.Log.Warn("app crashed", "app", app, "release", release, "err", r.inst.Err(), "restart_in", backoff(restarts))
 			s.publishRoutes() // stop sending traffic to a dead port
 		}
@@ -551,7 +648,7 @@ func (s *Server) reconcileApp(app, release string, plan detect.Plan) {
 			r.restarts++
 			r.retryAt = time.Now().Add(backoff(r.restarts))
 		} else {
-			s.running[app] = &running{release: release, inst: deadInstance{err}, log: devNull(), crashed: true,
+			s.running[app] = &running{release: release, inst: deadInstance{err}, crashed: true,
 				restarts: 1, retryAt: time.Now().Add(backoff(1))}
 		}
 		s.mu.Unlock()
@@ -589,11 +686,6 @@ func (d deadInstance) Done() <-chan struct{} {
 }
 func (d deadInstance) Err() error                   { return d.err }
 func (d deadInstance) Stop(_ context.Context) error { return nil }
-
-func devNull() *os.File {
-	f, _ := os.Open(os.DevNull)
-	return f
-}
 
 // ---- routes
 
@@ -709,6 +801,17 @@ func (s *Server) info(st *store.State, name string, a *store.App, withReleases b
 	return info
 }
 
+func (s *Server) releaseByID(id string) (store.Release, error) {
+	var rel store.Release
+	err := store.ErrNotFound
+	s.store.View(func(st *store.State) {
+		if r := st.Releases[id]; r != nil {
+			rel, err = *r, nil
+		}
+	})
+	return rel, err
+}
+
 // Release returns one release.
 func (s *Server) Release(app, id string) (store.Release, error) {
 	var rel store.Release
@@ -725,24 +828,6 @@ func (s *Server) Release(app, id string) (store.Release, error) {
 // to ask for next time.
 func (s *Server) ReadLog(app, id string, offset int64) ([]byte, int64, error) {
 	return readFrom(filepath.Join(s.releaseDir(app, id), "build.log"), offset, 1<<20)
-}
-
-// AppLog returns the last bytes of the current release's output.
-func (s *Server) AppLog(app string, tail int64) ([]byte, error) {
-	info, err := s.App(app)
-	if err != nil {
-		return nil, err
-	}
-	if info.Current == "" {
-		return nil, errors.New("app has no live release yet")
-	}
-	path := filepath.Join(s.releaseDir(app, info.Current), "app.log")
-	st, err := os.Stat(path)
-	if err != nil {
-		return nil, err
-	}
-	b, _, err := readFrom(path, max(0, st.Size()-tail), tail)
-	return b, err
 }
 
 func readFrom(path string, offset, limit int64) ([]byte, int64, error) {

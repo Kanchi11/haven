@@ -238,6 +238,12 @@ func (s *Server) handleChangeAccess(w http.ResponseWriter, r *http.Request, emai
 		return
 	}
 	s.cfg.Log.Info("access changed", "app", app, "by", email, "granted", len(add), "revoked", len(remove))
+	for _, t := range add {
+		s.auditf(app, email, "access.granted", "%s to %s", t.Relation, t.Subject)
+	}
+	for _, t := range remove {
+		s.auditf(app, email, "access.revoked", "%s from %s", t.Relation, t.Subject)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"app": app, "grants": s.authz.Access(appObject(app))})
 }
 
@@ -250,6 +256,7 @@ func (s *Server) claimOrAuthorize(app, email string) (int, error) {
 		if err := s.writeTuples([]authz.Tuple{owner}, nil); err != nil {
 			return http.StatusInternalServerError, err
 		}
+		s.auditf(app, email, "app.claimed", "%s became the owner", email)
 		return 0, nil
 	}
 	if s.Can(email, app, "deploy") {

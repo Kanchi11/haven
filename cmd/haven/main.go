@@ -35,7 +35,12 @@ Usage:
   haven share APP WHO [--role ROLE]     give access; ROLE is viewer (default), editor or owner
   haven unshare APP WHO                 take access away
   haven access APP                      who has access
-  haven logs APP                        show an app's recent output
+  haven logs APP [-f] [--since 10m] [--grep TEXT] [-n 200]
+                                        the app's output; -f keeps following
+  haven secrets APP                     list secret names (values are write-only)
+  haven secrets set APP NAME=VALUE...   set secrets (NAME=- reads the value from stdin)
+  haven secrets unset APP NAME...       remove secrets
+  haven audit APP                       who deployed, shared and changed what
   haven delete APP                      stop an app and delete it
   haven version                         print the version
 
@@ -109,6 +114,10 @@ func (c *cli) run(args []string) int {
 		err = c.apps()
 	case "logs":
 		err = c.logs(args[1:])
+	case "secrets":
+		err = c.secrets(args[1:])
+	case "audit":
+		err = c.auditCmd(args[1:])
 	case "delete":
 		err = c.delete(args[1:])
 	default:
@@ -266,22 +275,6 @@ func (c *cli) apps() error {
 		fmt.Fprintf(c.out, "%-20s %-8s %-9d %s\n", a.Name, state, a.Restarts, a.URL)
 	}
 	return nil
-}
-
-func (c *cli) logs(args []string) error {
-	if len(args) != 1 {
-		return errors.New("usage: haven logs APP")
-	}
-	resp, err := c.request(http.MethodGet, "/v1/apps/"+args[0]+"/logs", "", nil)
-	if err != nil {
-		return c.unreachable(err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return apiError(resp)
-	}
-	_, err = io.Copy(c.out, resp.Body)
-	return err
 }
 
 func (c *cli) delete(args []string) error {

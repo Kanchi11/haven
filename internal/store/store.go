@@ -56,12 +56,27 @@ type Token struct {
 	Created time.Time `json:"created"`
 }
 
+// AppSecrets are one app's secrets, encrypted: Key is the app's data key
+// wrapped by the master key; each value is sealed with the data key.
+type AppSecrets struct {
+	Key    string                  `json:"key"`
+	Values map[string]*SealedValue `json:"values"`
+}
+
+// SealedValue is one encrypted secret.
+type SealedValue struct {
+	Cipher  string    `json:"cipher"`
+	Updated time.Time `json:"updated"`
+	By      string    `json:"by"`
+}
+
 // State is everything the control plane remembers.
 type State struct {
-	Apps     map[string]*App     `json:"apps"`
-	Releases map[string]*Release `json:"releases"`
-	Tuples   []authz.Tuple       `json:"tuples"`
-	Tokens   map[string]*Token   `json:"tokens"` // by SHA-256 hex of the token
+	Apps     map[string]*App        `json:"apps"`
+	Releases map[string]*Release    `json:"releases"`
+	Tuples   []authz.Tuple          `json:"tuples"`
+	Tokens   map[string]*Token      `json:"tokens"` // by SHA-256 hex of the token
+	Secrets  map[string]*AppSecrets `json:"secrets,omitempty"`
 }
 
 // Store reads and changes State. Update runs fn under an exclusive lock and

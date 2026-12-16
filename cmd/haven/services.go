@@ -1,0 +1,228 @@
+package main
+
+import (
+	"bufio"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+)
+
+type logEntry struct {
+	Seq     uint64    `json:"seq"`
+	Time    time.Time `json:"time"`
+	Stream  string    `json:"stream"`
+	Release string    `json:"release"`
+	Line    string    `json:"line"`
+}
+
+// ansiCSI matches terminal escape sequences (colours, cursor moves, OSC
+// titles and links).
+var ansiCSI = regexp.MustCompile(`\x1b(\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(\x07|\x1b\\)|[@-Z\\-_])`)
+
+// sanitize makes an app's output safe to print in a terminal. Apps are
+// untrusted: escape sequences could recolour, hide or rewrite what the
+// operator sees, set the window title, or on some terminals do worse. Colour
+// codes are dropped and any other control character is shown as \xNN.
+func sanitize(s string) string {
+	s = ansiCSI.ReplaceAllString(s, "")
+	var b strings.Builder
+	for _, r := range s {
+		if r == '\t' || (r >= 0x20 && r != 0x7f && !(r >= 0x80 && r < 0xa0)) {
+			b.WriteRune(r)
+		} else {
+			fmt.Fprintf(&b, "\\x%02x", r)
+		}
+	}
+	return b.String()
+}
+
+func (c *cli) printEntry(e logEntry) {
+	tag := ""
+	switch e.Stream {
+	case "stderr":
+		tag = "! "
+	case "system":
+		tag = "haven: "
+	}
+	fmt.Fprintf(c.out, "%s %s%s\n", e.Time.Local().Format("15:04:05"), tag, sanitize(e.Line))
+}
+
+func (c *cli) logs(args []string) error {
+	fs := flag.NewFlagSet("logs", flag.ContinueOnError)
+	fs.SetOutput(c.err)
+	follow := fs.Bool("f", false, "keep following new lines")
+	since := fs.String("since", "", "only lines from this long ago, e.g. 10m or 2h")
+	grep := fs.String("grep", "", "only lines containing this text (case-insensitive)")
+	n := fs.Int("n", 200, "how many recent lines")
+	pos, err := splitArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 {
+		return errors.New("usage: haven logs APP [-f] [--since 10m] [--grep TEXT] [-n 200]")
+	}
+	q := url.Values{"limit": {strconv.Itoa(*n)}}
+	if *since != "" {
+		q.Set("since", *since)
+	}
+	if *grep != "" {
+		q.Set("q", *grep)
+	}
+	path := "/v1/apps/" + pos[0] + "/logs?"
+	if !*follow {
+		resp, err := c.request(http.MethodGet, path+q.Encode(), "", nil)
+		if err != nil {
+			return c.unreachable(err)
+		}
+		var out struct {
+			Entries []logEntry `json:"entries"`
+		}
+		if err := decode(resp, &out, http.StatusOK); err != nil {
+			return err
+		}
+		for _, e := range out.Entries {
+			c.printEntry(e)
+		}
+		return nil
+	}
+	q.Set("follow", "1")
+	// Streaming has no overall timeout; Ctrl-C ends it.
+	req, err := http.NewRequest(http.MethodGet, c.server+path+q.Encode(), nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Accept", "text/event-stream")
+	if tok := c.token(); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+	resp, err := (&http.Client{Transport: c.http.Transport}).Do(req)
+	if err != nil {
+		return c.unreachable(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return apiError(resp)
+	}
+	sc := bufio.NewScanner(resp.Body)
+	sc.Buffer(make([]byte, 64<<10), 1<<20)
+	for sc.Scan() {
+		data, ok := strings.CutPrefix(sc.Text(), "data: ")
+		if !ok {
+			continue
+		}
+		var e logEntry
+		if json.Unmarshal([]byte(data), &e) == nil {
+			c.printEntry(e)
+		}
+	}
+	return sc.Err()
+}
+
+func (c *cli) secrets(args []string) error {
+	switch {
+	case len(args) == 1:
+		return c.listSecrets(args[0])
+	case len(args) >= 3 && args[0] == "set":
+		set := map[string]string{}
+		for _, kv := range args[2:] {
+			name, value, ok := strings.Cut(kv, "=")
+			if !ok {
+				return fmt.Errorf("%q is not NAME=VALUE", kv)
+			}
+			if value == "-" { // keeps the value out of shell history and ps
+				b, err := io.ReadAll(io.LimitReader(os.Stdin, 64<<10))
+				if err != nil {
+					return err
+				}
+				value = strings.TrimRight(string(b), "\r\n")
+			}
+			set[name] = value
+		}
+		if err := c.changeSecrets(args[1], set, nil); err != nil {
+			return err
+		}
+		fmt.Fprintf(c.out, "Set %d secret(s) on %s; the app was restarted to use them\n", len(set), args[1])
+		return nil
+	case len(args) >= 3 && args[0] == "unset":
+		if err := c.changeSecrets(args[1], nil, args[2:]); err != nil {
+			return err
+		}
+		fmt.Fprintf(c.out, "Removed %s from %s\n", strings.Join(args[2:], ", "), args[1])
+		return nil
+	}
+	return errors.New("usage: haven secrets APP | haven secrets set APP NAME=VALUE... | haven secrets unset APP NAME...")
+}
+
+func (c *cli) changeSecrets(app string, set map[string]string, unset []string) error {
+	body, _ := json.Marshal(map[string]any{"set": set, "unset": unset})
+	resp, err := c.request(http.MethodPost, "/v1/apps/"+app+"/secrets", "application/json", strings.NewReader(string(body)))
+	if err != nil {
+		return c.unreachable(err)
+	}
+	var out map[string]any
+	return decode(resp, &out, http.StatusOK)
+}
+
+func (c *cli) listSecrets(app string) error {
+	resp, err := c.request(http.MethodGet, "/v1/apps/"+app+"/secrets", "", nil)
+	if err != nil {
+		return c.unreachable(err)
+	}
+	var out struct {
+		Secrets []struct {
+			Name    string    `json:"name"`
+			Updated time.Time `json:"updated"`
+			By      string    `json:"by"`
+		} `json:"secrets"`
+	}
+	if err := decode(resp, &out, http.StatusOK); err != nil {
+		return err
+	}
+	if len(out.Secrets) == 0 {
+		fmt.Fprintf(c.out, "%s has no secrets. Add one with: haven secrets set %s NAME=VALUE\n", app, app)
+		return nil
+	}
+	fmt.Fprintf(c.out, "%-24s %-17s %s\n", "NAME", "UPDATED", "BY")
+	for _, s := range out.Secrets {
+		fmt.Fprintf(c.out, "%-24s %-17s %s\n", s.Name, s.Updated.Local().Format("2006-01-02 15:04"), s.By)
+	}
+	return nil
+}
+
+func (c *cli) auditCmd(args []string) error {
+	if len(args) != 1 {
+		return errors.New("usage: haven audit APP")
+	}
+	resp, err := c.request(http.MethodGet, "/v1/apps/"+args[0]+"/audit", "", nil)
+	if err != nil {
+		return c.unreachable(err)
+	}
+	var out struct {
+		Events []struct {
+			Time   time.Time `json:"time"`
+			Actor  string    `json:"actor"`
+			Action string    `json:"action"`
+			Detail string    `json:"detail"`
+		} `json:"events"`
+	}
+	if err := decode(resp, &out, http.StatusOK); err != nil {
+		return err
+	}
+	for _, e := range out.Events {
+		actor := e.Actor
+		if actor == "" {
+			actor = "haven"
+		}
+		fmt.Fprintf(c.out, "%s  %-22s %-16s %s\n", e.Time.Local().Format("2006-01-02 15:04:05"), actor, e.Action, e.Detail)
+	}
+	return nil
+}

@@ -249,3 +249,19 @@ func TestBrowserLogin(t *testing.T) {
 		t.Fatalf("saved token %q", c.token())
 	}
 }
+
+func TestSanitize(t *testing.T) {
+	cases := map[string]string{
+		"\x1b[31mred\x1b[0m text":           "red text",
+		"title\x1b]0;pwned\x07 done":        "title done",
+		"link \x1b]8;;http://evil\x1b\\x":   "link x",
+		"bell\x07 and nul\x00 and cr\rover": `bell\x07 and nul\x00 and cr\x0dover`,
+		"tab\tok, unicode café ✓":           "tab\tok, unicode café ✓",
+		"c1 control \u009b31m":              `c1 control \x9b31m`,
+	}
+	for in, want := range cases {
+		if got := sanitize(in); got != want {
+			t.Errorf("sanitize(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
