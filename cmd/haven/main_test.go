@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"log/slog"
@@ -14,6 +15,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Kanchi11/haven/internal/agent"
+	"github.com/Kanchi11/haven/internal/auth"
 	"github.com/Kanchi11/haven/internal/controlplane"
 )
 
@@ -21,12 +24,24 @@ import (
 // as kay@example.com.
 func newCLI(t *testing.T) (*cli, *bytes.Buffer, *bytes.Buffer) {
 	t.Helper()
-	cp, err := controlplane.New(controlplane.Config{DataDir: t.TempDir(), DevLogin: true, Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	data := t.TempDir()
+	cp, err := controlplane.New(controlplane.Config{DataDir: data, DevLogin: true, SyncGrace: 100 * time.Millisecond,
+		ScheduleEvery: 100 * time.Millisecond, Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
 	if err != nil {
 		t.Fatal(err)
 	}
 	api := httptest.NewServer(cp.Handler())
-	t.Cleanup(func() { api.Close(); cp.Close() })
+	// One machine to run the apps.
+	sec, _ := auth.LoadSecrets(data)
+	ag, err := agent.New(agent.Config{Name: "node-1", ControlPlane: api.URL, Token: sec.NodeToken, DataDir: t.TempDir(),
+		Heartbeat: 100 * time.Millisecond, Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { ag.Run(ctx); close(done) }()
+	t.Cleanup(func() { cp.Close(); api.Close(); cancel(); <-done })
 	c, out, errOut := cliFor(t, api.URL)
 	if code := c.run([]string{"login", "--dev", "kay@example.com"}); code != 0 {
 		t.Fatalf("login: %s", errOut)
@@ -263,5 +278,28 @@ func TestSanitize(t *testing.T) {
 		if got := sanitize(in); got != want {
 			t.Errorf("sanitize(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestScaleAndNodes(t *testing.T) {
+	c, out, errOut := newCLI(t)
+	dir := filepath.Join(t.TempDir(), "web")
+	os.Mkdir(dir, 0o755)
+	os.WriteFile(filepath.Join(dir, "index.html"), []byte("x"), 0o644)
+	if code := c.run([]string{"deploy", dir}); code != 0 {
+		t.Fatalf("deploy: %s", errOut)
+	}
+	out.Reset()
+	c.run([]string{"nodes"})
+	if !strings.Contains(out.String(), "node-1") || !strings.Contains(out.String(), "up") {
+		t.Errorf("nodes:\n%s", out)
+	}
+	out.Reset()
+	if code := c.run([]string{"scale", "web", "3"}); code != 0 || !strings.Contains(out.String(), "3 copies") {
+		t.Errorf("scale: %d %s %s", code, out, errOut)
+	}
+	errOut.Reset()
+	if code := c.run([]string{"scale", "web", "many"}); code != 1 || !strings.Contains(errOut.String(), "not a number") {
+		t.Errorf("bad scale: %d %s", code, errOut)
 	}
 }

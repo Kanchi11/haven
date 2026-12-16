@@ -1,19 +1,20 @@
-// Package controlplane is Haven's brain on one machine (M1): it accepts
-// uploads, builds and starts releases, swaps traffic to a new release only
-// once it answers, keeps the current release of every app running, and
-// publishes the routing table that the edge router watches.
+// Package controlplane is Haven's brain. It accepts uploads, decides what
+// should run where, and publishes the routing table the edge routers watch;
+// node agents (package agent) run the apps.
 //
 // Design in one paragraph: the store holds desired state (each app's current
-// release). A reconciler compares it with actual state (running instances)
-// every second and fixes any difference: it starts what should run, restarts
-// what crashed (with exponential backoff), and stops what should not run.
-// Deploys are the only other writer; a per-app lock keeps a deploy and the
-// reconciler from acting on the same app at once.
+// release, a release being rolled out, how many copies, a configuration
+// generation). A scheduler turns that into placements, one per app copy on a
+// node, and agents long-poll for theirs. Agents report each copy's state in
+// heartbeats; a node whose heartbeats stop loses its lease and its copies
+// are placed elsewhere. New releases start next to the old ones, and the old
+// copies stop only once the new ones answer, so deploys have no downtime.
 package controlplane
 
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -26,11 +27,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Kanchi11/haven/internal/archive"
 	"github.com/Kanchi11/haven/internal/auth"
 	"github.com/Kanchi11/haven/internal/authz"
 	"github.com/Kanchi11/haven/internal/detect"
 	"github.com/Kanchi11/haven/internal/logstore"
-	"github.com/Kanchi11/haven/internal/runtime"
 	"github.com/Kanchi11/haven/internal/store"
 	"github.com/Kanchi11/haven/internal/vault"
 )
@@ -44,7 +45,13 @@ type Config struct {
 	StartTimeout time.Duration // for a new instance to answer HTTP
 	KeepReleases int           // release folders kept per app, current included
 	DevLogin     bool          // allow password-less sign-in from this machine (development only)
-	Log          *slog.Logger
+	// LeaseTTL: a node that has not sent a heartbeat for this long is gone.
+	LeaseTTL time.Duration
+	// SyncGrace: after starting, wait this long to hear from nodes before
+	// placing or stopping anything.
+	SyncGrace     time.Duration
+	ScheduleEvery time.Duration
+	Log           *slog.Logger
 }
 
 func (c *Config) defaults() {
@@ -63,20 +70,18 @@ func (c *Config) defaults() {
 	if c.KeepReleases == 0 {
 		c.KeepReleases = 3
 	}
+	if c.LeaseTTL == 0 {
+		c.LeaseTTL = 5 * time.Second
+	}
+	if c.SyncGrace == 0 {
+		c.SyncGrace = 3 * time.Second
+	}
+	if c.ScheduleEvery == 0 {
+		c.ScheduleEvery = 500 * time.Millisecond
+	}
 	if c.Log == nil {
 		c.Log = slog.Default()
 	}
-}
-
-// running is the instance serving an app's current release.
-type running struct {
-	release  string
-	inst     runtime.Instance
-	closeLog func() // flushes the app's last partial line
-	started  time.Time
-	restarts int       // consecutive crashes
-	retryAt  time.Time // earliest restart after a crash
-	crashed  bool
 }
 
 // Server is the control plane.
@@ -92,9 +97,16 @@ type Server struct {
 	logs  *logstore.Store // each app's output
 	audit *logstore.Store // who did what, per app, plus "_platform" for all
 
-	mu      sync.Mutex
-	running map[string]*running // by app
-	locks   map[string]*sync.Mutex
+	mu            sync.Mutex
+	locks         map[string]*sync.Mutex
+	nodes         map[string]*node
+	placements    map[string]*placement // by instance ID
+	unschedulable map[string]string     // app -> why a copy could not be placed
+	assignVersion uint64
+	assignChanged chan struct{} // closed and replaced when placements change
+	stateChanged  chan struct{} // closed and replaced when placements or copy states change
+	syncedAt      time.Time
+	kickCh        chan struct{}
 
 	routesMu      sync.Mutex
 	epoch         string // random per start; versions restart at 0 with it
@@ -107,11 +119,12 @@ type Server struct {
 }
 
 // New opens the store in cfg.DataDir, marks deploys interrupted by a restart
-// as failed, and starts the reconciler (which restarts every app's current
-// release). Call Close to stop everything.
+// as failed, and starts the scheduler. Apps keep running on their nodes
+// across a control plane restart: the scheduler adopts them. Call Close to
+// stop.
 func New(cfg Config) (*Server, error) {
 	cfg.defaults()
-	if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(cfg.DataDir, "artifacts"), 0o755); err != nil {
 		return nil, err
 	}
 	st, err := store.OpenFile(filepath.Join(cfg.DataDir, "state.json"))
@@ -123,6 +136,9 @@ func New(cfg Config) (*Server, error) {
 			if r.Status == store.Building || r.Status == store.Starting {
 				r.Status, r.Error, r.Finished = store.Failed, "control plane restarted during the deploy", time.Now()
 			}
+		}
+		for _, a := range s.Apps {
+			a.Pending = ""
 		}
 		return nil
 	})
@@ -155,33 +171,26 @@ func New(cfg Config) (*Server, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Server{
 		cfg: cfg, store: st, secrets: secrets, authz: engine, vault: v, logs: logs, audit: audit,
-		running: map[string]*running{}, locks: map[string]*sync.Mutex{},
+		locks: map[string]*sync.Mutex{}, nodes: map[string]*node{}, placements: map[string]*placement{},
+		unschedulable: map[string]string{}, assignChanged: make(chan struct{}), stateChanged: make(chan struct{}),
+		syncedAt: time.Now().Add(cfg.SyncGrace), kickCh: make(chan struct{}, 1),
 		routesChanged: make(chan struct{}),
 		epoch:         newEpoch(),
 		ctx:           ctx, cancel: cancel,
 	}
+	if err := s.migrateArtifacts(); err != nil {
+		return nil, err
+	}
 	s.wg.Add(1)
-	go s.reconcileLoop()
+	go s.scheduleLoop()
 	return s, nil
 }
 
-// Close stops the reconciler, waits for deploys in progress, and stops every
-// app gracefully.
+// Close stops the scheduler and waits for deploys in progress. Apps keep
+// running on their nodes.
 func (s *Server) Close() {
 	s.cancel()
 	s.wg.Wait()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var stops sync.WaitGroup
-	for app, r := range s.running {
-		stops.Add(1)
-		go func(r *running) {
-			defer stops.Done()
-			s.stopInstance(r)
-		}(r)
-		delete(s.running, app)
-	}
-	stops.Wait()
 	s.logs.Close()
 	s.audit.Close()
 }
@@ -233,6 +242,12 @@ func (s *Server) URL(app string) string {
 
 func newEpoch() string {
 	b := make([]byte, 8)
+	rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+func hex8() string {
+	b := make([]byte, 4)
 	rand.Read(b)
 	return hex.EncodeToString(b)
 }
@@ -296,108 +311,145 @@ func (s *Server) deploy(app, id string) {
 		return
 	}
 	say("Detected %s app: %s", plan.Kind, plan.Reason)
-	if err := s.setRelease(id, func(r *store.Release) { r.Plan = &plan }); err != nil {
-		s.fail(id, say, err)
+
+	// The source becomes an artifact named by its SHA-256: nodes download it
+	// and refuse anything whose checksum differs (an image digest, in
+	// container terms).
+	sha, err := s.packArtifact(src)
+	if err != nil {
+		s.fail(id, say, fmt.Errorf("packing the release: %w", err))
 		return
 	}
-	for _, step := range plan.Build {
-		say("Running: %s", joinArgs(step))
-		ctx, cancel := context.WithTimeout(s.ctx, s.cfg.BuildTimeout)
-		err := runtime.Run(ctx, src, step, buildLog)
-		cancel()
-		if err != nil {
-			s.fail(id, say, fmt.Errorf("build step failed: %w", err))
-			return
-		}
-	}
-	if err := s.setRelease(id, func(r *store.Release) { r.Status = store.Starting }); err != nil {
-		s.fail(id, say, err)
-		return
-	}
-	if plan.Start == "" {
-		say("Starting static file server")
-	} else {
-		say("Starting: %s", plan.Start)
-	}
-	r, err := s.startInstance(app, id, plan)
+	var copies, gen int
+	err = s.store.Update(func(st *store.State) error {
+		r := st.Releases[id]
+		r.Plan, r.Artifact, r.Status = &plan, sha, store.Starting
+		a := st.Apps[app]
+		a.Pending = id
+		copies, gen = a.Copies(), a.Gen
+		return nil
+	})
 	if err != nil {
 		s.fail(id, say, err)
 		return
 	}
+	say("Artifact %s; starting %d %s on the nodes", sha[:12], copies, plural(copies, "copy", "copies"))
+	s.kick()
 
-	if err := s.swapIn(app, id, r); err != nil {
+	err = s.waitRollout(app, id, gen, copies, s.cfg.BuildTimeout+s.cfg.StartTimeout)
+	if err != nil {
+		s.store.Update(func(st *store.State) error {
+			if a := st.Apps[app]; a != nil && a.Pending == id {
+				a.Pending = ""
+			}
+			return nil
+		})
+		s.kick() // the scheduler removes the failed copies; the old release keeps serving
 		s.fail(id, say, err)
 		return
 	}
+	// Swap: the new release becomes current; the scheduler retires the old
+	// copies, which keep serving until then.
+	err = s.store.Update(func(st *store.State) error {
+		a := st.Apps[app]
+		if prev := st.Releases[a.Current]; prev != nil && prev.ID != id {
+			prev.Status = store.Superseded
+		}
+		a.Current, a.Pending = id, ""
+		rel := st.Releases[id]
+		rel.Status, rel.Finished = store.Live, time.Now()
+		return nil
+	})
+	if err != nil {
+		s.fail(id, say, err)
+		return
+	}
+	s.kick()
+	s.publishRoutes()
 	say("Live at %s", s.URL(app))
 	s.auditf(app, "", "deploy.live", "release %s is live", id)
 	s.prune(app)
 }
 
-// swapIn makes instance r (of release id) the one serving app: record it as
-// current, publish the route, and stop the old instance once the router has
-// switched. The caller holds the app's lock.
-func (s *Server) swapIn(app, id string, r *running) error {
-	s.mu.Lock()
-	old := s.running[app]
-	s.running[app] = r
-	s.mu.Unlock()
-	err := s.store.Update(func(st *store.State) error {
-		a := st.Apps[app]
-		if prev := st.Releases[a.Current]; prev != nil && prev.ID != id {
-			prev.Status = store.Superseded
+// migrateArtifacts packs an artifact for each serving release deployed
+// before releases had one (M1 to M4 ran apps inside the control plane), so
+// node agents can run it.
+func (s *Server) migrateArtifacts() error {
+	var need []*store.Release
+	s.store.View(func(st *store.State) {
+		for _, a := range st.Apps {
+			if r := st.Releases[a.Current]; r != nil && r.Artifact == "" {
+				c := *r
+				need = append(need, &c)
+			}
 		}
-		a.Current = id
-		rel := st.Releases[id]
-		if rel.Status != store.Live {
-			rel.Status, rel.Finished = store.Live, time.Now()
-		}
-		return nil
 	})
-	if err != nil {
-		s.mu.Lock()
-		s.running[app] = old
-		s.mu.Unlock()
-		s.stopInstance(r)
-		return err
-	}
-	s.publishRoutes()
-	if old != nil {
-		s.wg.Add(1)
-		go func() {
-			defer s.wg.Done()
-			time.Sleep(2 * time.Second) // let the router switch and in-flight requests finish
-			s.stopInstance(old)
-		}()
+	for _, r := range need {
+		src := filepath.Join(s.releaseDir(r.App, r.ID), "src")
+		if _, err := os.Stat(src); err != nil {
+			s.cfg.Log.Warn("release from before M5 has no source left; redeploy it", "app", r.App, "release", r.ID)
+			continue
+		}
+		// Builds used to happen in place; leave their output out of the artifact.
+		os.RemoveAll(filepath.Join(src, ".venv"))
+		os.RemoveAll(filepath.Join(src, "node_modules"))
+		sha, err := s.packArtifact(src)
+		if err != nil {
+			return fmt.Errorf("packing an artifact for %s: %w", r.ID, err)
+		}
+		if err := s.setRelease(r.ID, func(rel *store.Release) { rel.Artifact = sha }); err != nil {
+			return err
+		}
+		s.cfg.Log.Info("packed an artifact for a release from before M5", "app", r.App, "release", r.ID)
 	}
 	return nil
 }
 
-// Restart starts a fresh instance of the current release (to pick up new
-// secrets) and swaps it in without downtime. An app not running yet is left
-// to the reconciler.
-func (s *Server) Restart(app string) error {
-	lock := s.appLock(app)
-	lock.Lock()
-	defer lock.Unlock()
-	var current string
-	var plan *detect.Plan
-	s.store.View(func(st *store.State) {
-		if a := st.Apps[app]; a != nil {
-			current = a.Current
-			if r := st.Releases[current]; r != nil {
-				plan = r.Plan
-			}
-		}
-	})
-	if current == "" || plan == nil {
-		return nil
+func plural(n int, one, many string) string {
+	if n == 1 {
+		return one
 	}
-	r, err := s.startInstance(app, current, *plan)
+	return many
+}
+
+// packArtifact archives a release's source into artifacts/<sha256>.tar.gz.
+func (s *Server) packArtifact(src string) (string, error) {
+	tmp, err := os.CreateTemp(filepath.Join(s.cfg.DataDir, "artifacts"), ".pack-*")
 	if err != nil {
+		return "", err
+	}
+	defer os.Remove(tmp.Name())
+	h := sha256.New()
+	if _, err := archive.Pack(src, io.MultiWriter(tmp, h), archive.DefaultLimits); err != nil {
+		tmp.Close()
+		return "", err
+	}
+	if err := tmp.Close(); err != nil {
+		return "", err
+	}
+	sha := hex.EncodeToString(h.Sum(nil))
+	return sha, os.Rename(tmp.Name(), s.artifactPath(sha))
+}
+
+// Restart rolls every copy of app over to a new configuration generation
+// (to pick up changed secrets) with no downtime, and waits for it.
+func (s *Server) Restart(app string) error {
+	var current string
+	var gen, copies int
+	err := s.store.Update(func(st *store.State) error {
+		a := st.Apps[app]
+		if a == nil {
+			return store.ErrNotFound
+		}
+		a.Gen++
+		current, gen, copies = a.Current, a.Gen, a.Copies()
+		return nil
+	})
+	if err != nil || current == "" {
 		return err
 	}
-	return s.swapIn(app, current, r)
+	s.kick()
+	return s.waitRollout(app, current, gen, copies, s.cfg.StartTimeout+s.cfg.BuildTimeout)
 }
 
 func (s *Server) fail(id string, say func(string, ...any), err error) {
@@ -422,69 +474,6 @@ func (s *Server) setRelease(id string, fn func(*store.Release)) error {
 		fn(r)
 		return nil
 	})
-}
-
-// DataDir is an app's persistent folder: it survives redeploys and is
-// deleted with the app.
-func (s *Server) DataDir(app string) string { return filepath.Join(s.appDir(app), "data") }
-
-// startInstance starts a release with the app's secrets and data folder and
-// waits until it answers HTTP. Output goes to the app's log, with secret
-// values redacted.
-func (s *Server) startInstance(app, id string, plan detect.Plan) (*running, error) {
-	port, err := runtime.FreePort()
-	if err != nil {
-		return nil, err
-	}
-	secrets, err := s.secretValues(app)
-	if err != nil {
-		return nil, fmt.Errorf("reading secrets: %w", err)
-	}
-	data := s.DataDir(app)
-	if err := os.MkdirAll(data, 0o700); err != nil {
-		return nil, err
-	}
-	log, err := s.logs.Log(app)
-	if err != nil {
-		return nil, err
-	}
-	log.Append(time.Now(), logstore.System, id, fmt.Sprintf("starting release %s on port %d", id, port))
-	stdout := logstore.NewLineWriter(log, logstore.Stdout, id, secrets)
-	stderr := logstore.NewLineWriter(log, logstore.Stderr, id, secrets)
-	closeLog := func() { stdout.Close(); stderr.Close(); log.Flush() }
-
-	env := []string{"HAVEN_APP=" + app, "HAVEN_RELEASE=" + id, "HAVEN_URL=" + s.URL(app),
-		"HAVEN_DATA_DIR=" + data, "HAVEN_SQLITE_PATH=" + filepath.Join(data, "app.db")}
-	for name, value := range secrets {
-		env = append(env, name+"="+value)
-	}
-	inst, err := runtime.Start(runtime.Spec{
-		Dir: filepath.Join(s.releaseDir(app, id), "src"), Command: plan.Start, Port: port,
-		Log: stdout, Stderr: stderr, Env: env,
-	})
-	if err != nil {
-		closeLog()
-		return nil, err
-	}
-	ctx, cancel := context.WithTimeout(s.ctx, s.cfg.StartTimeout)
-	defer cancel()
-	if err := runtime.WaitReady(ctx, inst); err != nil {
-		stopCtx, c := context.WithTimeout(context.Background(), 5*time.Second)
-		inst.Stop(stopCtx)
-		c()
-		closeLog()
-		return nil, fmt.Errorf("%w (see: haven logs %s)", err, app)
-	}
-	return &running{release: id, inst: inst, closeLog: closeLog, started: time.Now()}, nil
-}
-
-func (s *Server) stopInstance(r *running) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	_ = r.inst.Stop(ctx)
-	if r.closeLog != nil {
-		r.closeLog()
-	}
 }
 
 // prune deletes the folders of all but the newest KeepReleases releases that
@@ -534,14 +523,7 @@ func (s *Server) DeleteApp(app string) error {
 	if err != nil {
 		return err
 	}
-	s.mu.Lock()
-	r := s.running[app]
-	delete(s.running, app)
-	s.mu.Unlock()
-	s.publishRoutes()
-	if r != nil {
-		s.stopInstance(r)
-	}
+	s.kick() // the scheduler drops the app's copies; agents stop them and delete its data
 	var remove []authz.Tuple
 	for _, t := range s.authz.Tuples() {
 		if t.Object == appObject(app) {
@@ -558,154 +540,7 @@ func (s *Server) DeleteApp(app string) error {
 	return os.RemoveAll(s.appDir(app))
 }
 
-// ---- reconciler
-
-func (s *Server) reconcileLoop() {
-	defer s.wg.Done()
-	t := time.NewTicker(time.Second)
-	defer t.Stop()
-	for {
-		s.reconcile()
-		select {
-		case <-s.ctx.Done():
-			return
-		case <-t.C:
-		}
-	}
-}
-
-// backoff is the wait before restart number n (1, 2, 4 ... 60 seconds), like
-// Kubernetes' CrashLoopBackOff.
-func backoff(n int) time.Duration {
-	d := time.Second << min(n-1, 6)
-	return min(d, 60*time.Second)
-}
-
-func (s *Server) reconcile() {
-	desired := map[string]string{} // app -> release
-	plans := map[string]detect.Plan{}
-	s.store.View(func(st *store.State) {
-		for name, a := range st.Apps {
-			if r := st.Releases[a.Current]; r != nil && r.Plan != nil {
-				desired[name] = a.Current
-				plans[name] = *r.Plan
-			}
-		}
-	})
-	for app, release := range desired {
-		lock := s.appLock(app)
-		if !lock.TryLock() { // a deploy or delete is working on this app
-			continue
-		}
-		s.reconcileApp(app, release, plans[app])
-		lock.Unlock()
-	}
-}
-
-func (s *Server) reconcileApp(app, release string, plan detect.Plan) {
-	now := time.Now()
-	restarts := 0
-	s.mu.Lock()
-	r := s.running[app]
-	if r != nil && r.release == release {
-		if !isDone(r.inst) {
-			s.mu.Unlock()
-			return // running as desired
-		}
-		justCrashed := !r.crashed
-		if justCrashed {
-			r.crashed = true
-			if now.Sub(r.started) > time.Minute {
-				r.restarts = 0 // it had been healthy; start the backoff over
-			}
-			r.restarts++
-			r.retryAt = now.Add(backoff(r.restarts))
-		}
-		restarts = r.restarts
-		retryAt := r.retryAt
-		s.mu.Unlock()
-		if justCrashed {
-			if r.closeLog != nil {
-				r.closeLog()
-			}
-			if l, err := s.logs.Log(app); err == nil {
-				l.Append(time.Now(), logstore.System, release, fmt.Sprintf("app exited: %v; restarting in %s", r.inst.Err(), backoff(restarts)))
-			}
-			s.cfg.Log.Warn("app crashed", "app", app, "release", release, "err", r.inst.Err(), "restart_in", backoff(restarts))
-			s.publishRoutes() // stop sending traffic to a dead port
-		}
-		if now.Before(retryAt) {
-			return
-		}
-	} else {
-		s.mu.Unlock()
-	}
-
-	nr, err := s.startInstance(app, release, plan)
-	s.mu.Lock()
-	if err != nil {
-		if r != nil && r.release == release {
-			r.restarts++
-			r.retryAt = time.Now().Add(backoff(r.restarts))
-		} else {
-			s.running[app] = &running{release: release, inst: deadInstance{err}, crashed: true,
-				restarts: 1, retryAt: time.Now().Add(backoff(1))}
-		}
-		s.mu.Unlock()
-		s.cfg.Log.Warn("start failed", "app", app, "release", release, "err", err)
-		return
-	}
-	nr.restarts = restarts
-	old := s.running[app]
-	s.running[app] = nr
-	s.mu.Unlock()
-	if old != nil && old.release != release && !isDone(old.inst) {
-		s.stopInstance(old)
-	}
-	s.cfg.Log.Info("app started", "app", app, "release", release, "port", nr.inst.Port())
-	s.publishRoutes()
-}
-
-func isDone(inst runtime.Instance) bool {
-	select {
-	case <-inst.Done():
-		return true
-	default:
-		return false
-	}
-}
-
-// deadInstance stands in for an instance that failed to start.
-type deadInstance struct{ err error }
-
-func (d deadInstance) Port() int { return 0 }
-func (d deadInstance) Done() <-chan struct{} {
-	c := make(chan struct{})
-	close(c)
-	return c
-}
-func (d deadInstance) Err() error                   { return d.err }
-func (d deadInstance) Stop(_ context.Context) error { return nil }
-
 // ---- routes
-
-// Routes returns the routing table (host -> URLs of the app's running
-// copies) and its version.
-func (s *Server) Routes() (map[string][]string, uint64) {
-	s.routesMu.Lock()
-	v := s.routesVersion
-	s.routesMu.Unlock()
-	routes := map[string][]string{}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for app, r := range s.running {
-		if isDone(r.inst) {
-			continue
-		}
-		routes[s.Host(app)] = append(routes[s.Host(app)], fmt.Sprintf("http://127.0.0.1:%d", r.inst.Port()))
-	}
-	return routes, v
-}
 
 // Epoch identifies this run of the control plane. Route versions count from
 // zero again after a restart, so a watcher that sees a new epoch must take the
@@ -742,12 +577,26 @@ func (s *Server) publishRoutes() {
 
 // AppInfo is an app as the API shows it.
 type AppInfo struct {
-	Name     string         `json:"name"`
-	URL      string         `json:"url"`
-	Current  string         `json:"current,omitempty"`
-	Running  bool           `json:"running"`
-	Restarts int            `json:"restarts"`
-	Releases []ReleaseBrief `json:"releases,omitempty"`
+	Name          string         `json:"name"`
+	URL           string         `json:"url"`
+	Current       string         `json:"current,omitempty"`
+	Pending       string         `json:"pending,omitempty"`
+	Running       bool           `json:"running"`  // at least one copy answers
+	Restarts      int            `json:"restarts"` // crashes of the copy that crashed most
+	Replicas      int            `json:"replicas"`
+	Unschedulable string         `json:"unschedulable,omitempty"`
+	Instances     []InstanceInfo `json:"instances,omitempty"`
+	Releases      []ReleaseBrief `json:"releases,omitempty"`
+}
+
+// InstanceInfo is one copy of an app.
+type InstanceInfo struct {
+	ID       string `json:"id"`
+	Node     string `json:"node"`
+	Release  string `json:"release"`
+	State    string `json:"state"`
+	Restarts int    `json:"restarts"`
+	Error    string `json:"error,omitempty"`
 }
 
 // ReleaseBrief is a release in an app listing.
@@ -784,13 +633,29 @@ func (s *Server) App(name string) (AppInfo, error) {
 }
 
 func (s *Server) info(st *store.State, name string, a *store.App, withReleases bool) AppInfo {
-	info := AppInfo{Name: name, URL: s.URL(name), Current: a.Current}
+	info := AppInfo{Name: name, URL: s.URL(name), Current: a.Current, Pending: a.Pending, Replicas: a.Copies(),
+		Instances: []InstanceInfo{}}
 	s.mu.Lock()
-	if r := s.running[name]; r != nil {
-		info.Running = !isDone(r.inst)
-		info.Restarts = r.restarts
+	info.Unschedulable = s.unschedulable[name]
+	for _, p := range s.placements {
+		if p.app != name {
+			continue
+		}
+		ii := InstanceInfo{ID: p.id, Node: p.node, Release: p.release, State: "pending"}
+		if n := s.nodes[p.node]; n != nil {
+			if st, ok := n.statuses[p.id]; ok {
+				ii.State, ii.Restarts, ii.Error = st.State, st.Restarts, st.Error
+			}
+			if !n.alive {
+				ii.State = "node lost"
+			}
+		}
+		info.Running = info.Running || s.readyLocked(p)
+		info.Restarts = max(info.Restarts, ii.Restarts)
+		info.Instances = append(info.Instances, ii)
 	}
 	s.mu.Unlock()
+	sort.Slice(info.Instances, func(i, j int) bool { return info.Instances[i].ID < info.Instances[j].ID })
 	if withReleases {
 		for i, r := range st.ReleasesOf(name) {
 			if i == 10 {

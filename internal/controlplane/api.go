@@ -117,6 +117,19 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/check", s.internal(s.handleCheck))
 	mux.HandleFunc("POST /v1/tokens", s.internal(s.handleMintToken))
 	mux.HandleFunc("POST /v1/dev/token", s.handleDevToken)
+
+	// For node agents only.
+	mux.HandleFunc("POST /v1/nodes/{name}/heartbeat", s.nodeOnly(s.handleHeartbeat))
+	mux.HandleFunc("GET /v1/nodes/{name}/assignments", s.nodeOnly(s.handleAssignments))
+	mux.HandleFunc("POST /v1/nodes/{name}/logs", s.nodeOnly(s.handleNodeLogs))
+	mux.HandleFunc("POST /v1/nodes/{name}/leave", s.nodeOnly(s.handleLeave))
+	mux.HandleFunc("GET /v1/artifacts/{sha}", s.nodeOnly(s.handleArtifact))
+
+	// Nodes and scaling, for people.
+	mux.HandleFunc("GET /v1/nodes", s.user(func(w http.ResponseWriter, _ *http.Request, _ string) {
+		writeJSON(w, http.StatusOK, map[string]any{"nodes": s.Nodes()})
+	}))
+	mux.HandleFunc("POST /v1/apps/{app}/scale", s.user(s.handleScale))
 	return mux
 }
 

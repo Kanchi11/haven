@@ -2,7 +2,7 @@
 
 A cloud for small software: a safe home for the tools people build with coding agents. One command gives an app a URL, a login wall and a share button, so a team can use it as easily as a shared document. Every app is treated as untrusted code and runs isolated.
 
-> Status: **M4, the web console.** A React and TypeScript dashboard at `console.localhost` for apps, releases, live logs, sharing, secrets and the audit trail, tested end to end in a real browser. Before it: storage, encrypted secrets and a log store built from scratch (M3); a login wall with Google-Doc-style sharing (M2); one-command deploys with zero-downtime releases and crash restarts (M1). Many machines (M5) come next. See the [milestones](docs/design.md#milestones).
+> Status: **M5 in progress: many machines.** Apps run on node agents across machines, as several copies behind a load-balancing router; when a machine dies, its apps move, and in the test 400 requests during a machine's death all succeeded. Before it: a React and TypeScript console (M4); storage, encrypted secrets and a log store built from scratch (M3); a login wall with Google-Doc-style sharing (M2); one-command deploys with zero-downtime releases (M1). See the [milestones](docs/design.md#milestones).
 
 ## Try it
 
@@ -11,7 +11,7 @@ Requires Go 1.24+, Node 22 (for the console) and Python 3 (for Python apps).
 ```bash
 make test     # Go unit and integration tests, with the race detector
 make web      # builds the console once
-make dev      # runs the control plane (havend) and the router, with password-less dev sign-in
+make dev      # runs the control plane (havend), one node agent and the router, with password-less dev sign-in
 make e2e      # end-to-end tests in Chrome against a real Haven
 ```
 
@@ -37,7 +37,10 @@ Open `http://notes.localhost:8080` in Chrome and sign in as `sam@example.com`: y
 | `haven logs APP [-f] [--since 10m] [--grep TEXT]` | the app's output; `-f` follows live |
 | `haven secrets set APP NAME=VALUE`, `haven secrets APP` | encrypted secrets, given to the app as environment variables; values are write-only |
 | `haven audit APP` | who deployed, shared and changed what |
+| `haven scale APP N`, `haven nodes` | run N copies spread over the machines; list the machines |
 | `haven apps`, `haven delete APP` | |
+
+**Add a machine:** in another terminal, `./bin/haven-agent --name node-2 --data /tmp/haven-node-2`. Then `haven scale notes 2` puts one copy on each; stop a machine with Ctrl-C and watch `haven nodes` and the console move its copy.
 
 Every app gets `X-Haven-User` (who is signed in), `HAVEN_DATA_DIR` (a folder kept across redeploys) and `HAVEN_SQLITE_PATH` (a database file in it). See [examples/notes](examples/notes/app.py).
 
@@ -76,6 +79,8 @@ haven deploy ──upload──▶ havend (control plane)          router :8080
 - **A log store built from scratch** ([ADR 0005](docs/adr/0005-app-services.md)): segmented append-only files with checksummed records, crash recovery, a sparse time index (the last minute of 200,000 lines in 40 µs) and live following over server-sent events. Secret values are redacted before anything is stored.
 - **Envelope encryption for secrets:** a data key per app, wrapped by a master key, AES-256-GCM bound to the app and name.
 - **The console is a backend-for-frontend at the edge** ([ADR 0006](docs/adr/0006-web-console.md)): the router forwards its API calls on behalf of the signed-in user, so no token reaches the browser. Strict Content-Security-Policy (no inline scripts, enforced by an end-to-end test), a CSRF header on every change, and untrusted data rendered only as text.
+- **Many machines** ([ADR 0007](docs/adr/0007-many-machines.md)): a node agent on each machine runs apps; a scheduler places copies (spread first, then best-fit bin packing); heartbeats and leases detect dead machines and move their apps; releases are artifacts named by their SHA-256; rollouts start new copies next to old ones. A restarted control plane adopts running apps instead of restarting them, and a restarted agent reaps whatever a crashed one left running.
+- **Load balancing and rate limits:** power-of-two-choices balancing, outlier ejection, retries only when they cannot repeat a side effect, and token-bucket limits per user and app.
 - **Uploads are untrusted:** archives are unpacked with path checks, no links, and size and file limits; `.env` files are never uploaded; apps get a short allow-list of environment variables.
 
 ## Layout
@@ -84,12 +89,16 @@ haven deploy ──upload──▶ havend (control plane)          router :8080
 web/                    the console: React, TypeScript, Vite; Vitest and Playwright tests
 cmd/haven/              CLI for people and coding agents
 cmd/havend/             control plane binary
+cmd/haven-agent/        node agent binary
 cmd/router/             edge router binary
-internal/controlplane/  API, deploy pipeline, reconciler, route publishing, access and tokens
+internal/controlplane/  API, deploy pipeline, scheduler, node API, route publishing, access and tokens
 internal/detect/        works out how to build and start an app
+internal/agent/         node agent: runs assigned app copies, heartbeats, ships logs
+internal/agentapi/      messages between the control plane and agents
 internal/archive/       packs uploads; unpacks them safely
 internal/auth/          signed sessions and codes, shared secrets, OpenID Connect client
 internal/authz/         Zanzibar-style permission engine
+internal/ratelimit/     token-bucket rate limiter
 internal/logstore/      append-only log store (app logs and audit)
 internal/vault/         envelope encryption for secrets
 internal/runtime/       starts, health-checks and stops app processes

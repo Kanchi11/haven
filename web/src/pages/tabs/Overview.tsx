@@ -32,9 +32,44 @@ export function Overview({ info, onChange }: { info: AppInfo; onChange: () => vo
       <dl className="facts">
         <dt>Current release</dt>
         <dd>{info.current ?? "none yet"}</dd>
+        <dt>Copies wanted</dt>
+        <dd>{info.replicas ?? 1}</dd>
         <dt>Restarts after crashes</dt>
         <dd>{info.restarts}</dd>
       </dl>
+      {info.unschedulable && (
+        <p className="error" role="alert">
+          Cannot place a copy: {info.unschedulable}
+        </p>
+      )}
+
+      <h2>Copies</h2>
+      <table>
+        <thead>
+          <tr>
+            <th scope="col">Copy</th>
+            <th scope="col">Machine</th>
+            <th scope="col">Release</th>
+            <th scope="col">State</th>
+            <th scope="col">Restarts</th>
+          </tr>
+        </thead>
+        <tbody>
+          {(info.instances ?? []).map((i) => (
+            <tr key={i.id}>
+              <td>
+                <code>{i.id}</code>
+              </td>
+              <td>{i.node}</td>
+              <td>
+                <code>{i.release}</code>
+              </td>
+              <td title={i.error}>{i.state}</td>
+              <td>{i.restarts}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
 
       <h2>Releases</h2>
       <ErrorNote error={error} />

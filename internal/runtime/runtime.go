@@ -114,7 +114,10 @@ func startProcess(spec Spec) (*process, error) {
 	return p, nil
 }
 
-func (p *process) Port() int             { return p.port }
+func (p *process) Port() int { return p.port }
+
+// Pgid is the process group the app and everything it started run in.
+func (p *process) Pgid() int             { return p.cmd.Process.Pid }
 func (p *process) Done() <-chan struct{} { return p.done }
 func (p *process) Err() error {
 	select {

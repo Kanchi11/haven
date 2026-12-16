@@ -34,9 +34,20 @@ type App struct {
 	Name    string    `json:"name"`
 	Created time.Time `json:"created"`
 	// Current is the release that should be serving: the control plane's
-	// desired state, which the reconciler keeps running.
+	// desired state, which the scheduler keeps running.
 	Current string `json:"current,omitempty"`
+	// Pending is a release being rolled out next to Current; it becomes
+	// Current once enough of its copies answer.
+	Pending string `json:"pending,omitempty"`
+	// Replicas is how many copies should run (at least 1).
+	Replicas int `json:"replicas,omitempty"`
+	// Gen counts configuration changes (secrets): bumping it rolls every
+	// copy over to the new configuration.
+	Gen int `json:"gen,omitempty"`
 }
+
+// Copies is Replicas, at least 1.
+func (a *App) Copies() int { return max(a.Replicas, 1) }
 
 // Release is one deploy of an app's source.
 type Release struct {
@@ -44,6 +55,7 @@ type Release struct {
 	App      string       `json:"app"`
 	Status   string       `json:"status"`
 	Plan     *detect.Plan `json:"plan,omitempty"`
+	Artifact string       `json:"artifact,omitempty"` // SHA-256 of the source archive agents run
 	Error    string       `json:"error,omitempty"`
 	Created  time.Time    `json:"created"`
 	Finished time.Time    `json:"finished,omitzero"`

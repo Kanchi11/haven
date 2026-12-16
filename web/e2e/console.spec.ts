@@ -16,6 +16,7 @@ test("an owner shares an app, sets a secret, and sees it all audited", async ({ 
   await kay.getByRole("link", { name: "site", exact: true }).click();
   await expect(kay.getByRole("heading", { name: "site" })).toBeVisible();
   await expect(kay.getByText("running")).toBeVisible();
+  await expect(kay.getByRole("cell", { name: "e2e-node" })).toBeVisible(); // which machine runs the copy
 
   // Share with Sam as a viewer.
   await kay.getByRole("link", { name: "Sharing" }).click();

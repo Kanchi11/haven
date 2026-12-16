@@ -231,7 +231,7 @@ func TestConcurrentWritersAndReaders(t *testing.T) {
 
 func TestLineWriter(t *testing.T) {
 	l := open(t, t.TempDir(), Limits{SegmentBytes: 1 << 20, MaxBytes: 1 << 30, MaxLine: 20})
-	w := NewLineWriter(l, Stderr, "r9", map[string]string{"API_KEY": "sk-live-12345", "SHORT": "abc", "DB_PASSWORD": "hunter2hunter2"})
+	w := NewLineWriter(l, l.limits.MaxLine, Stderr, "r9", map[string]string{"API_KEY": "sk-live-12345", "SHORT": "abc", "DB_PASSWORD": "hunter2hunter2"})
 	fmt.Fprint(w, "connecting with sk-live-12345\nab")
 	fmt.Fprint(w, "c then hunter2hunter2\r\n")
 	fmt.Fprint(w, strings.Repeat("x", 45)) // no newline, longer than MaxLine
@@ -258,7 +258,7 @@ func TestLineWriter(t *testing.T) {
 
 func TestSecretSplitAcrossPiecesIsRedacted(t *testing.T) {
 	l := open(t, t.TempDir(), Limits{SegmentBytes: 1 << 20, MaxBytes: 1 << 30, MaxLine: 10})
-	w := NewLineWriter(l, Stdout, "", map[string]string{"TOKEN": "SECRET-VALUE-42"})
+	w := NewLineWriter(l, l.limits.MaxLine, Stdout, "", map[string]string{"TOKEN": "SECRET-VALUE-42"})
 	// No newline, written byte by byte, with the secret straddling the 10-byte piece boundary.
 	for _, b := range []byte("0123456SECRET-VALUE-42 and more text without a newline") {
 		w.Write([]byte{b})

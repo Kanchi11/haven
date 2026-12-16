@@ -5,10 +5,16 @@ export type AppInfo = {
   name: string;
   url: string;
   current?: string;
+  pending?: string;
   running: boolean;
   restarts: number;
+  replicas?: number;
+  unschedulable?: string;
+  instances?: InstanceInfo[];
   releases?: ReleaseBrief[];
 };
+
+export type InstanceInfo = { id: string; node: string; release: string; state: string; restarts: number; error?: string };
 
 export type ReleaseBrief = { id: string; status: ReleaseStatus; error?: string };
 export type ReleaseStatus = "building" | "starting" | "live" | "failed" | "superseded";

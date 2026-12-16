@@ -19,6 +19,7 @@ build:
 	go build -ldflags "$(LDFLAGS)" -o bin/haven ./cmd/haven
 	go build -ldflags "$(LDFLAGS)" -o bin/router ./cmd/router
 	go build -ldflags "$(LDFLAGS)" -o bin/havend ./cmd/havend
+	go build -ldflags "$(LDFLAGS)" -o bin/haven-agent ./cmd/haven-agent
 
 run-router: build
 	./bin/router --route notes.localhost=http://127.0.0.1:9001
@@ -35,14 +36,18 @@ web-test:
 e2e: build
 	cd web && npm run build && PW_CHANNEL=$${PW_CHANNEL-chrome} npx playwright test
 
-# Run the whole platform locally with password-less dev sign-in. Ctrl-C stops
-# everything (and every app). Then, in another terminal:
+# Run the whole platform locally with password-less dev sign-in: the control
+# plane, one node agent and the router. Ctrl-C stops everything (and every
+# app). In another terminal:
 #   ./bin/haven login --dev you@example.com
 #   ./bin/haven deploy examples/notes
 # and open http://console.localhost:8080 (run `make web` once first).
+# A second "machine" in a third terminal:
+#   ./bin/haven-agent --name node-2 --data /tmp/haven-node-2
 dev: build
 	@trap 'kill 0' INT TERM; \
 	./bin/havend --dev-login & \
+	./bin/haven-agent --name node-1 & \
 	./bin/router --control-plane http://127.0.0.1:8090 --dev-login --console-dir web/dist & \
 	wait
 

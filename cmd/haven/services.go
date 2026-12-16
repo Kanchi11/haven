@@ -226,3 +226,57 @@ func (c *cli) auditCmd(args []string) error {
 	}
 	return nil
 }
+
+func (c *cli) scale(args []string) error {
+	if len(args) != 2 {
+		return errors.New("usage: haven scale APP N")
+	}
+	n, err := strconv.Atoi(args[1])
+	if err != nil {
+		return fmt.Errorf("%q is not a number", args[1])
+	}
+	body, _ := json.Marshal(map[string]int{"replicas": n})
+	resp, err := c.request(http.MethodPost, "/v1/apps/"+args[0]+"/scale", "application/json", strings.NewReader(string(body)))
+	if err != nil {
+		return c.unreachable(err)
+	}
+	var out map[string]any
+	if err := decode(resp, &out, http.StatusOK); err != nil {
+		return err
+	}
+	fmt.Fprintf(c.out, "%s will run %d %s\n", args[0], n, map[bool]string{true: "copy", false: "copies"}[n == 1])
+	return nil
+}
+
+func (c *cli) nodes() error {
+	resp, err := c.request(http.MethodGet, "/v1/nodes", "", nil)
+	if err != nil {
+		return c.unreachable(err)
+	}
+	var out struct {
+		Nodes []struct {
+			Name       string `json:"name"`
+			Addr       string `json:"addr"`
+			Alive      bool   `json:"alive"`
+			CapacityMB int    `json:"capacity_mb"`
+			UsedMB     int    `json:"used_mb"`
+			Copies     int    `json:"copies"`
+		} `json:"nodes"`
+	}
+	if err := decode(resp, &out, http.StatusOK); err != nil {
+		return err
+	}
+	if len(out.Nodes) == 0 {
+		fmt.Fprintln(c.out, "No machines yet. Start one with: haven-agent --name node-1")
+		return nil
+	}
+	fmt.Fprintf(c.out, "%-16s %-6s %-7s %-14s %s\n", "NODE", "STATE", "COPIES", "MEMORY", "ADDRESS")
+	for _, n := range out.Nodes {
+		state := "lost"
+		if n.Alive {
+			state = "up"
+		}
+		fmt.Fprintf(c.out, "%-16s %-6s %-7d %-14s %s\n", n.Name, state, n.Copies, fmt.Sprintf("%d/%d MB", n.UsedMB, n.CapacityMB), n.Addr)
+	}
+	return nil
+}

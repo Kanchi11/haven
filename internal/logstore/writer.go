@@ -8,11 +8,18 @@ import (
 	"time"
 )
 
+// Appender receives lines: a Log on the control plane, or a node agent's
+// shipper that forwards them.
+type Appender interface {
+	Append(t time.Time, stream byte, release, line string) (uint64, error)
+}
+
 // LineWriter turns a byte stream (an app's stdout or stderr) into log lines.
 // It is an io.Writer, so it can be handed to a process directly. Secret
 // values are replaced before anything is stored.
 type LineWriter struct {
-	log     *Log
+	log     Appender
+	maxLine int
 	stream  byte
 	release string
 	redact  *strings.Replacer
@@ -24,8 +31,8 @@ type LineWriter struct {
 
 // NewLineWriter writes to log. Each value in secrets (name -> value) that is
 // 6 characters or longer is replaced by "[redacted NAME]" wherever it appears.
-func NewLineWriter(log *Log, stream byte, release string, secrets map[string]string) *LineWriter {
-	w := &LineWriter{log: log, stream: stream, release: release}
+func NewLineWriter(log Appender, maxLine int, stream byte, release string, secrets map[string]string) *LineWriter {
+	w := &LineWriter{log: log, maxLine: maxLine, stream: stream, release: release}
 	var names []string
 	for name, v := range secrets {
 		if len(v) >= 6 { // short values would redact ordinary words
@@ -62,12 +69,12 @@ func (w *LineWriter) Write(p []byte) (int, error) {
 	// first, and keep back enough bytes that a secret starting inside a piece
 	// is wholly in the buffer, so it is never split across two pieces.
 	keep := max(w.longest-1, 0)
-	if len(w.partial) >= w.log.limits.MaxLine+keep && w.redact != nil {
+	if len(w.partial) >= w.maxLine+keep && w.redact != nil {
 		w.partial = []byte(w.redact.Replace(string(w.partial)))
 	}
-	for len(w.partial) >= w.log.limits.MaxLine+keep {
-		w.log.Append(time.Now(), w.stream, w.release, string(w.partial[:w.log.limits.MaxLine]))
-		w.partial = w.partial[w.log.limits.MaxLine:]
+	for len(w.partial) >= w.maxLine+keep {
+		w.log.Append(time.Now(), w.stream, w.release, string(w.partial[:w.maxLine]))
+		w.partial = w.partial[w.maxLine:]
 	}
 	return len(p), nil
 }
@@ -81,9 +88,9 @@ func (w *LineWriter) Close() error {
 		if w.redact != nil {
 			rest = w.redact.Replace(rest)
 		}
-		for len(rest) > w.log.limits.MaxLine {
-			w.log.Append(time.Now(), w.stream, w.release, rest[:w.log.limits.MaxLine])
-			rest = rest[w.log.limits.MaxLine:]
+		for len(rest) > w.maxLine {
+			w.log.Append(time.Now(), w.stream, w.release, rest[:w.maxLine])
+			rest = rest[w.maxLine:]
 		}
 		w.log.Append(time.Now(), w.stream, w.release, rest)
 		w.partial = nil

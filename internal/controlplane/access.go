@@ -20,6 +20,7 @@ import (
 type Who struct {
 	Email    string // a signed-in user, or ""
 	Internal bool   // the router, using the shared internal token
+	Node     bool   // a node agent, using the node token
 }
 
 type whoKey struct{}
@@ -66,6 +67,9 @@ func (s *Server) identify(r *http.Request) Who {
 	scheme, tok, ok := strings.Cut(r.Header.Get("Authorization"), " ")
 	if !ok || !strings.EqualFold(scheme, "Bearer") || tok == "" {
 		return Who{}
+	}
+	if subtle.ConstantTimeCompare([]byte(tok), []byte(s.secrets.NodeToken)) == 1 {
+		return Who{Node: true}
 	}
 	if subtle.ConstantTimeCompare([]byte(tok), []byte(s.secrets.InternalToken)) == 1 {
 		// The router's console acting for a signed-in user: that user, with

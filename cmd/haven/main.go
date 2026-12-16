@@ -41,6 +41,8 @@ Usage:
   haven secrets set APP NAME=VALUE...   set secrets (NAME=- reads the value from stdin)
   haven secrets unset APP NAME...       remove secrets
   haven audit APP                       who deployed, shared and changed what
+  haven scale APP N                     run N copies, spread over the machines
+  haven nodes                           the machines running apps
   haven delete APP                      stop an app and delete it
   haven version                         print the version
 
@@ -120,6 +122,10 @@ func (c *cli) run(args []string) int {
 		err = c.auditCmd(args[1:])
 	case "delete":
 		err = c.delete(args[1:])
+	case "scale":
+		err = c.scale(args[1:])
+	case "nodes":
+		err = c.nodes()
 	default:
 		fmt.Fprintf(c.err, "unknown command %q\n\n%s", args[0], usage)
 		return 2

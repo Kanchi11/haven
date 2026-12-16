@@ -50,8 +50,12 @@ func TestSecretsReachAppButNothingElse(t *testing.T) {
 	// Not in the API's answer, the state file, or the logs.
 	raw, _ := json.Marshal(out)
 	state, _ := os.ReadFile(filepath.Join(data, "state.json"))
-	_, logs := call(t, api, apiToken, http.MethodGet, "/v1/apps/svc/logs?limit=1000", nil)
-	logsJSON, _ := json.Marshal(logs)
+	var logsJSON []byte
+	eventually(t, "the app's output shipped from its node", 5*time.Second, func() bool {
+		_, logs := call(t, api, apiToken, http.MethodGet, "/v1/apps/svc/logs?limit=1000", nil)
+		logsJSON, _ = json.Marshal(logs)
+		return strings.Contains(string(logsJSON), "starting with key [redacted")
+	})
 	for where, text := range map[string]string{"API response": string(raw), "state file": string(state), "logs": string(logsJSON)} {
 		if strings.Contains(text, secret) {
 			t.Errorf("secret value found in the %s", where)
@@ -101,14 +105,15 @@ func TestSecretRules(t *testing.T) {
 
 func TestDataSurvivesRedeploy(t *testing.T) {
 	needPython(t)
-	s, api := newServer(t, t.TempDir())
+	s, api := newControlPlane(t, t.TempDir())
+	n := startNode(t, s, api.URL, "node-1")
 	counter := `web: n=$(cat "$HAVEN_DATA_DIR/n" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "$HAVEN_DATA_DIR/n"; echo $n > n.txt; exec python3 -m http.server "$PORT" --bind 127.0.0.1` + "\n"
 	deploy(t, s, api, "counter", map[string]string{"Procfile": counter, "v": "1"})
 	deploy(t, s, api, "counter", map[string]string{"Procfile": counter, "v": "2"})
 	if body, _ := fetch(t, s, "counter", "/n.txt"); strings.TrimSpace(body) != "2" {
 		t.Fatalf("data folder did not survive the redeploy: n=%q", body)
 	}
-	if st, err := os.Stat(s.DataDir("counter")); err != nil || st.Mode().Perm() != 0o700 {
+	if st, err := os.Stat(filepath.Join(n.dataDir, "apps", "counter")); err != nil || st.Mode().Perm() != 0o700 {
 		t.Errorf("data folder: %v %v", st, err)
 	}
 }

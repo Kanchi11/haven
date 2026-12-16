@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -18,16 +19,79 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Kanchi11/haven/internal/agent"
 	"github.com/Kanchi11/haven/internal/archive"
 	"github.com/Kanchi11/haven/internal/store"
 )
 
 const pyServer = "web: exec python3 -m http.server \"$PORT\" --bind 127.0.0.1\n"
 
+// testLog discards logs unless HAVEN_TEST_LOG is set.
+func testLog() *slog.Logger {
+	if os.Getenv("HAVEN_TEST_LOG") != "" {
+		return slog.New(slog.NewTextHandler(os.Stderr, nil))
+	}
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
+
+// testConfig has short timings so failures are noticed in tests quickly.
+func testConfig(dataDir string) Config {
+	return Config{DataDir: dataDir, StartTimeout: 15 * time.Second, BuildTimeout: 2 * time.Minute,
+		LeaseTTL: time.Second, SyncGrace: 300 * time.Millisecond, ScheduleEvery: 100 * time.Millisecond,
+		Log: testLog()}
+}
+
+// node is an agent running in the test, standing in for a machine.
+type testNode struct {
+	agent   *agent.Agent
+	dataDir string
+	cancel  context.CancelFunc
+	done    chan struct{}
+}
+
+// startNode starts an agent called name against the control plane at url.
+func startNode(t *testing.T, s *Server, url, name string) *testNode {
+	t.Helper()
+	dir := t.TempDir()
+	a, err := agent.New(agent.Config{Name: name, ControlPlane: url, Token: s.secrets.NodeToken, DataDir: dir,
+		Heartbeat: 100 * time.Millisecond, StartTimeout: 15 * time.Second, CapacityMB: 1024,
+		Log: testLog()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	n := &testNode{agent: a, dataDir: dir, cancel: cancel, done: make(chan struct{})}
+	go func() { a.Run(ctx); close(n.done) }()
+	t.Cleanup(n.stop)
+	return n
+}
+
+// stop shuts the node down on purpose (Ctrl-C): it stops its apps and says
+// goodbye to the control plane.
+func (n *testNode) stop() {
+	n.cancel()
+	<-n.done
+}
+
+// crash takes the node down without a word, as a machine dying would: only
+// the lease running out tells the control plane.
+func (n *testNode) crash() {
+	n.agent.Partition()
+	n.cancel()
+	<-n.done
+}
+
 func newServer(t *testing.T, dataDir string) (*Server, *httptest.Server) {
 	t.Helper()
-	s, err := New(Config{DataDir: dataDir, StartTimeout: 15 * time.Second,
-		Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	s, api := newControlPlane(t, dataDir)
+	startNode(t, s, api.URL, "node-1")
+	return s, api
+}
+
+// newControlPlane starts a control plane with no nodes.
+func newControlPlane(t *testing.T, dataDir string) (*Server, *httptest.Server) {
+	t.Helper()
+	s, err := New(testConfig(dataDir))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -259,16 +323,15 @@ func TestFailedDeployKeepsOldRelease(t *testing.T) {
 
 func TestCrashedAppIsRestarted(t *testing.T) {
 	needPython(t)
-	s, api := newServer(t, t.TempDir())
+	s, api := newControlPlane(t, t.TempDir())
+	n := startNode(t, s, api.URL, "node-1")
 	deploy(t, s, api, "crashy", map[string]string{"Procfile": pyServer, "index.html": "alive"})
 	routes, _ := s.Routes()
 	first := routes[s.Host("crashy")][0]
 
-	s.mu.Lock()
-	inst := s.running["crashy"].inst
-	s.mu.Unlock()
-	inst.Stop(context.Background()) // simulate a crash
-
+	if !n.agent.Kill("crashy") { // simulate a crash
+		t.Fatal("no process to kill")
+	}
 	eventually(t, "route removed after crash", 3*time.Second, func() bool {
 		r, _ := s.Routes()
 		return len(r[s.Host("crashy")]) == 0
@@ -286,23 +349,55 @@ func TestCrashedAppIsRestarted(t *testing.T) {
 	}
 }
 
-func TestRestartRecoversApps(t *testing.T) {
+func TestControlPlaneRestartAdoptsRunningApps(t *testing.T) {
 	data := t.TempDir()
-	s1, err := New(Config{DataDir: data, Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	// A fixed address, so the node finds the restarted control plane.
+	ln, _ := net.Listen("tcp", "127.0.0.1:0")
+	addr := ln.Addr().String()
+	s1, err := New(testConfig(data))
 	if err != nil {
 		t.Fatal(err)
 	}
-	api1 := httptest.NewServer(s1.Handler())
+	api1 := &httptest.Server{Listener: ln, Config: &http.Server{Handler: s1.Handler()}}
+	api1.Start()
 	apiToken = tokenFor(t, s1, owner)
+	startNode(t, s1, api1.URL, "node-1")
 	deploy(t, s1, api1, "keep", map[string]string{"index.html": "still here"})
-	api1.Close()
+	routes, _ := s1.Routes()
+	before := routes[s1.Host("keep")]
+	// Stop the control plane before its HTTP server: closing the server
+	// waits for the node's open long poll, and a still-running scheduler
+	// would meanwhile (rightly) declare the silent node lost.
 	s1.Close()
+	api1.Close()
 
-	s2, _ := newServer(t, data)
-	eventually(t, "app back after control plane restart", 5*time.Second, func() bool {
+	// Down for longer than a lease: the node keeps the app running.
+	time.Sleep(1500 * time.Millisecond)
+	if resp, err := http.Get(before[0]); err != nil {
+		t.Fatalf("app stopped while the control plane was down: %v", err)
+	} else {
+		resp.Body.Close()
+	}
+
+	s2, err := New(testConfig(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln2, err := net.Listen("tcp", addr)
+	if err != nil {
+		t.Skip("port was taken meanwhile: ", err)
+	}
+	api2 := &httptest.Server{Listener: ln2, Config: &http.Server{Handler: s2.Handler()}}
+	api2.Start()
+	t.Cleanup(func() { api2.Close(); s2.Close() })
+	eventually(t, "app routed again after control plane restart", 5*time.Second, func() bool {
 		body, err := fetch(t, s2, "keep", "/")
 		return err == nil && body == "still here"
 	})
+	after, _ := s2.Routes()
+	if after[s2.Host("keep")][0] != before[0] {
+		t.Errorf("the app was restarted instead of adopted: %v -> %v", before, after[s2.Host("keep")])
+	}
 }
 
 func TestUploadRejected(t *testing.T) {
@@ -331,7 +426,7 @@ func TestUploadRejected(t *testing.T) {
 }
 
 func TestWaitRoutesLongPoll(t *testing.T) {
-	s, api := newServer(t, t.TempDir())
+	s, api := newControlPlane(t, t.TempDir()) // no node yet: nothing changes on its own
 	_, v := s.Routes()
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
@@ -342,6 +437,7 @@ func TestWaitRoutesLongPoll(t *testing.T) {
 	if _, got := s.WaitRoutes(context.Background(), "old-epoch", v+100); got != v {
 		t.Fatalf("new epoch should answer at once with version %d, got %d", v, got)
 	}
+	startNode(t, s, api.URL, "node-1")
 	done := make(chan map[string][]string)
 	go func() {
 		// Like the router: keep long-polling from the last version seen.
@@ -396,14 +492,5 @@ func TestPruneKeepsRecentReleases(t *testing.T) {
 	}
 	if _, err := os.Stat(s.releaseDir("many", ids[4])); err != nil {
 		t.Fatal("current release folder deleted")
-	}
-}
-
-func TestBackoff(t *testing.T) {
-	want := []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 16 * time.Second, 32 * time.Second, time.Minute, time.Minute}
-	for i, w := range want {
-		if got := backoff(i + 1); got != w {
-			t.Errorf("backoff(%d) = %v, want %v", i+1, got, w)
-		}
 	}
 }
