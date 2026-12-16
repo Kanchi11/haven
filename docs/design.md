@@ -26,8 +26,8 @@ Every app is treated as hostile: gVisor sandbox per app, cgroup limits, default-
 
 | | Milestone | Demo |
 | --- | --- | --- |
-| M0 | Foundations: repo, CI, local dev, router core | Router proxies by hostname |
-| M1 | Deploy one app on one machine | `haven deploy .` serves a Flask app |
+| M0 ✓ | Foundations: repo, CI, local dev, router core | Router proxies by hostname |
+| M1 ✓ | Deploy one app on one machine | `haven deploy .` serves a Flask app |
 | M2 | Login and sharing | Sam can open the app, a stranger cannot |
 | M3 | App services: database, storage, secrets, logs | A to-do app that knows who added what |
 | M4 | Many machines: control plane, node agents, scheduler, sleep and wake | Kill a worker mid-request; apps move |

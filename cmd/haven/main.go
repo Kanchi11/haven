@@ -1,43 +1,304 @@
 // Command haven is the CLI people and coding agents use to deploy and share
-// apps. M0 ships only "version"; "deploy" arrives in M1 and "share" in M2.
+// apps. It talks to the control plane (havend) over HTTP; set HAVEN_SERVER to
+// point it somewhere other than http://127.0.0.1:8090.
 package main
 
 import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"flag"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
 
+	"github.com/Kanchi11/haven/internal/archive"
+	"github.com/Kanchi11/haven/internal/controlplane"
+	"github.com/Kanchi11/haven/internal/store"
 	"github.com/Kanchi11/haven/internal/version"
 )
 
 const usage = `haven deploys small apps and shares them with your team.
 
 Usage:
-  haven version     print the version
-  haven deploy      deploy the app in this folder (coming in M1)
-  haven share       share an app with someone (coming in M2)
+  haven deploy [folder] [--name NAME]   deploy an app (default: this folder)
+  haven apps                            list your apps
+  haven logs APP                        show an app's recent output
+  haven delete APP                      stop an app and delete it
+  haven version                         print the version
+
+Environment:
+  HAVEN_SERVER   control plane address (default http://127.0.0.1:8090)
 `
 
-func main() {
-	os.Exit(run(os.Args[1:]))
+// cli holds what a command needs, so tests can swap the output and server.
+type cli struct {
+	out, err io.Writer
+	server   string
+	http     *http.Client
+	poll     time.Duration
 }
 
-func run(args []string) int {
+func main() {
+	server := os.Getenv("HAVEN_SERVER")
+	if server == "" {
+		server = "http://127.0.0.1:8090"
+	}
+	c := &cli{out: os.Stdout, err: os.Stderr, server: strings.TrimRight(server, "/"),
+		http: &http.Client{Timeout: 5 * time.Minute}, poll: 500 * time.Millisecond}
+	os.Exit(c.run(os.Args[1:]))
+}
+
+func (c *cli) run(args []string) int {
 	if len(args) == 0 {
-		fmt.Print(usage)
+		fmt.Fprint(c.out, usage)
 		return 2
 	}
+	var err error
 	switch args[0] {
 	case "version":
-		fmt.Println("haven", version.Version)
+		fmt.Fprintln(c.out, "haven", version.Version)
 		return 0
-	case "deploy", "share":
-		fmt.Fprintf(os.Stderr, "haven %s is not built yet; see docs/design.md for the milestone plan\n", args[0])
-		return 1
 	case "help", "-h", "--help":
-		fmt.Print(usage)
+		fmt.Fprint(c.out, usage)
 		return 0
+	case "deploy":
+		err = c.deploy(args[1:])
+	case "apps":
+		err = c.apps()
+	case "logs":
+		err = c.logs(args[1:])
+	case "delete":
+		err = c.delete(args[1:])
+	case "share":
+		err = errors.New("haven share arrives in M2 (login and sharing)")
 	default:
-		fmt.Fprintf(os.Stderr, "unknown command %q\n\n%s", args[0], usage)
+		fmt.Fprintf(c.err, "unknown command %q\n\n%s", args[0], usage)
 		return 2
 	}
+	if err != nil {
+		fmt.Fprintln(c.err, "error:", err)
+		return 1
+	}
+	return 0
+}
+
+// ---- deploy
+
+func (c *cli) deploy(args []string) error {
+	fs := flag.NewFlagSet("deploy", flag.ContinueOnError)
+	fs.SetOutput(c.err)
+	name := fs.String("name", "", "app name (default: the folder's name)")
+	// Accept the folder before or after flags: "haven deploy . --name x".
+	var dir string
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		dir, args = args[0], args[1:]
+	}
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if dir == "" {
+		dir = fs.Arg(0)
+	}
+	if dir == "" {
+		dir = "."
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return err
+	}
+	if st, err := os.Stat(abs); err != nil || !st.IsDir() {
+		return fmt.Errorf("%s is not a folder", dir)
+	}
+	if *name == "" {
+		*name = nameFromFolder(abs)
+	}
+	if err := controlplane.ValidName(*name); err != nil {
+		return fmt.Errorf("%w; pick one with --name", err)
+	}
+
+	var buf bytes.Buffer
+	packed, err := archive.Pack(abs, &buf, archive.DefaultLimits)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(c.out, "Uploading %s: %d files, %s\n", *name, packed.Files, size(int64(buf.Len())))
+	for _, s := range packed.Skipped {
+		fmt.Fprintf(c.out, "  left out %s\n", s)
+	}
+
+	var created struct {
+		Release store.Release `json:"release"`
+		URL     string        `json:"url"`
+		Error   string        `json:"error"`
+	}
+	resp, err := c.http.Post(c.server+"/v1/apps/"+*name+"/releases", "application/gzip", &buf)
+	if err != nil {
+		return c.unreachable(err)
+	}
+	if err := decode(resp, &created, http.StatusAccepted); err != nil {
+		return err
+	}
+	return c.follow(*name, created.Release.ID, created.URL)
+}
+
+// follow prints the build log as it grows until the release is live or failed.
+func (c *cli) follow(app, id, url string) error {
+	var offset int64
+	base := c.server + "/v1/apps/" + app + "/releases/" + id
+	for {
+		var rel store.Release
+		resp, err := c.http.Get(base)
+		if err != nil {
+			return c.unreachable(err)
+		}
+		if err := decode(resp, &rel, http.StatusOK); err != nil {
+			return err
+		}
+		// Read the log after the status, so a finished release's log is complete.
+		if offset, err = c.printLog(base+"/log", offset); err != nil {
+			return err
+		}
+		switch rel.Status {
+		case store.Live:
+			fmt.Fprintf(c.out, "\nDone. Open %s\n", url)
+			return nil
+		case store.Failed, store.Superseded:
+			return fmt.Errorf("deploy %s %s: %s", id, rel.Status, rel.Error)
+		}
+		time.Sleep(c.poll)
+	}
+}
+
+func (c *cli) printLog(u string, offset int64) (int64, error) {
+	resp, err := c.http.Get(fmt.Sprintf("%s?offset=%d", u, offset))
+	if err != nil {
+		return offset, c.unreachable(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return offset, fmt.Errorf("reading the build log: %s", resp.Status)
+	}
+	if _, err := io.Copy(c.out, resp.Body); err != nil {
+		return offset, err
+	}
+	next, err := strconv.ParseInt(resp.Header.Get("X-Log-Offset"), 10, 64)
+	if err != nil {
+		return offset, errors.New("reading the build log: no offset")
+	}
+	return next, nil
+}
+
+var notNameChars = regexp.MustCompile(`[^a-z0-9-]+`)
+
+// nameFromFolder turns "My Notes_App" into "my-notes-app".
+func nameFromFolder(dir string) string {
+	n := notNameChars.ReplaceAllString(strings.ToLower(filepath.Base(dir)), "-")
+	n = strings.Trim(n, "-")
+	if len(n) > 40 {
+		n = strings.Trim(n[:40], "-")
+	}
+	return n
+}
+
+// ---- other commands
+
+func (c *cli) apps() error {
+	var out struct {
+		Apps []controlplane.AppInfo `json:"apps"`
+	}
+	resp, err := c.http.Get(c.server + "/v1/apps")
+	if err != nil {
+		return c.unreachable(err)
+	}
+	if err := decode(resp, &out, http.StatusOK); err != nil {
+		return err
+	}
+	if len(out.Apps) == 0 {
+		fmt.Fprintln(c.out, "No apps yet. Deploy one with: haven deploy")
+		return nil
+	}
+	fmt.Fprintf(c.out, "%-20s %-8s %-9s %s\n", "APP", "STATE", "RESTARTS", "URL")
+	for _, a := range out.Apps {
+		state := "stopped"
+		if a.Running {
+			state = "running"
+		}
+		fmt.Fprintf(c.out, "%-20s %-8s %-9d %s\n", a.Name, state, a.Restarts, a.URL)
+	}
+	return nil
+}
+
+func (c *cli) logs(args []string) error {
+	if len(args) != 1 {
+		return errors.New("usage: haven logs APP")
+	}
+	resp, err := c.http.Get(c.server + "/v1/apps/" + args[0] + "/logs")
+	if err != nil {
+		return c.unreachable(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return apiError(resp)
+	}
+	_, err = io.Copy(c.out, resp.Body)
+	return err
+}
+
+func (c *cli) delete(args []string) error {
+	if len(args) != 1 {
+		return errors.New("usage: haven delete APP")
+	}
+	req, _ := http.NewRequest(http.MethodDelete, c.server+"/v1/apps/"+args[0], nil)
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return c.unreachable(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		return apiError(resp)
+	}
+	fmt.Fprintf(c.out, "Deleted %s\n", args[0])
+	return nil
+}
+
+// ---- helpers
+
+func (c *cli) unreachable(err error) error {
+	return fmt.Errorf("cannot reach the Haven control plane at %s (is havend running?): %w", c.server, err)
+}
+
+func decode(resp *http.Response, v any, want int) error {
+	defer resp.Body.Close()
+	if resp.StatusCode != want {
+		return apiError(resp)
+	}
+	return json.NewDecoder(resp.Body).Decode(v)
+}
+
+func apiError(resp *http.Response) error {
+	var e struct {
+		Error string `json:"error"`
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if json.Unmarshal(body, &e) == nil && e.Error != "" {
+		return errors.New(e.Error)
+	}
+	return fmt.Errorf("control plane answered %s", resp.Status)
+}
+
+func size(n int64) string {
+	switch {
+	case n >= 1<<20:
+		return fmt.Sprintf("%.1f MB", float64(n)/(1<<20))
+	case n >= 1<<10:
+		return fmt.Sprintf("%.1f KB", float64(n)/(1<<10))
+	}
+	return fmt.Sprintf("%d B", n)
 }

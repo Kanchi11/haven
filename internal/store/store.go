@@ -1,0 +1,165 @@
+// Package store keeps the control plane's state: apps and their releases.
+//
+// M1 keeps it in one JSON file, written atomically (temp file, fsync, rename)
+// so a crash mid-write leaves the old state intact. The control plane moves
+// to Postgres in M4, when several machines share it; the Store interface is
+// the seam for that.
+package store
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"sync"
+	"time"
+
+	"github.com/Kanchi11/haven/internal/detect"
+)
+
+// Release statuses.
+const (
+	Building   = "building"
+	Starting   = "starting"
+	Live       = "live"
+	Failed     = "failed"
+	Superseded = "superseded"
+)
+
+// App is a deployed application.
+type App struct {
+	Name    string    `json:"name"`
+	Created time.Time `json:"created"`
+	// Current is the release that should be serving: the control plane's
+	// desired state, which the reconciler keeps running.
+	Current string `json:"current,omitempty"`
+}
+
+// Release is one deploy of an app's source.
+type Release struct {
+	ID       string       `json:"id"`
+	App      string       `json:"app"`
+	Status   string       `json:"status"`
+	Plan     *detect.Plan `json:"plan,omitempty"`
+	Error    string       `json:"error,omitempty"`
+	Created  time.Time    `json:"created"`
+	Finished time.Time    `json:"finished,omitzero"`
+}
+
+// State is everything the control plane remembers.
+type State struct {
+	Apps     map[string]*App     `json:"apps"`
+	Releases map[string]*Release `json:"releases"`
+}
+
+// Store reads and changes State. Update runs fn under an exclusive lock and
+// saves the result only if fn returns nil.
+type Store interface {
+	View(fn func(*State))
+	Update(fn func(*State) error) error
+}
+
+// ErrNotFound is returned for unknown apps or releases.
+var ErrNotFound = errors.New("not found")
+
+// File is a Store backed by one JSON file.
+type File struct {
+	path  string
+	mu    sync.RWMutex
+	state *State
+}
+
+// OpenFile loads the state at path, or starts empty if the file does not exist.
+func OpenFile(path string) (*File, error) {
+	f := &File{path: path, state: &State{Apps: map[string]*App{}, Releases: map[string]*Release{}}}
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return f, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(raw, f.state); err != nil {
+		return nil, fmt.Errorf("store: %s is corrupt: %w", path, err)
+	}
+	if f.state.Apps == nil {
+		f.state.Apps = map[string]*App{}
+	}
+	if f.state.Releases == nil {
+		f.state.Releases = map[string]*Release{}
+	}
+	return f, nil
+}
+
+// View runs fn with a read lock. fn must not keep or change what it sees.
+func (f *File) View(fn func(*State)) {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	fn(f.state)
+}
+
+// Update runs fn on a copy of the state and, if fn succeeds, saves the copy
+// and makes it current. A failed fn or save leaves the state untouched.
+func (f *File) Update(fn func(*State) error) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	next, err := clone(f.state)
+	if err != nil {
+		return err
+	}
+	if err := fn(next); err != nil {
+		return err
+	}
+	if err := writeAtomic(f.path, next); err != nil {
+		return err
+	}
+	f.state = next
+	return nil
+}
+
+func clone(s *State) (*State, error) {
+	raw, err := json.Marshal(s)
+	if err != nil {
+		return nil, err
+	}
+	var c State
+	return &c, json.Unmarshal(raw, &c)
+}
+
+func writeAtomic(path string, s *State) error {
+	raw, err := json.MarshalIndent(s, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".state-*.json")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name()) // no-op after a successful rename
+	if _, err := tmp.Write(raw); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
+}
+
+// ReleasesOf returns an app's releases, newest first.
+func (s *State) ReleasesOf(app string) []*Release {
+	var out []*Release
+	for _, r := range s.Releases {
+		if r.App == app {
+			out = append(out, r)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID > out[j].ID })
+	return out
+}

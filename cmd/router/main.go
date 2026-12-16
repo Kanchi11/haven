@@ -1,9 +1,10 @@
 // Command router runs Haven's edge router.
 //
-// M0: routes come from --route flags (host=backend). From M1 the control
-// plane supplies them.
+// Routes come from the control plane (--control-plane), which the router
+// watches, or from --route flags for testing without one.
 //
-//	router --listen :8080 --route notes.localhost=http://127.0.0.1:9001
+//	router --control-plane http://127.0.0.1:8090
+//	router --route notes.localhost=http://127.0.0.1:9001
 package main
 
 import (
@@ -32,18 +33,19 @@ func (r *routeFlags) Set(v string) error { *r = append(*r, v); return nil }
 func main() {
 	listen := flag.String("listen", ":8080", "address for app traffic")
 	admin := flag.String("admin", ":8081", "address for health checks")
+	controlPlane := flag.String("control-plane", "", "control plane URL to take routes from, e.g. http://127.0.0.1:8090")
 	var routes routeFlags
-	flag.Var(&routes, "route", "host=backend URL; repeatable")
+	flag.Var(&routes, "route", "host=backend URL; repeatable (ignored with --control-plane)")
 	flag.Parse()
 
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
-	if err := run(*listen, *admin, routes, log); err != nil {
+	if err := run(*listen, *admin, *controlPlane, routes, log); err != nil {
 		log.Error("router stopped", "err", err)
 		os.Exit(1)
 	}
 }
 
-func run(listen, admin string, routes []string, log *slog.Logger) error {
+func run(listen, admin, controlPlane string, routes []string, log *slog.Logger) error {
 	table := router.NewTable()
 	for _, r := range routes {
 		host, backend, ok := strings.Cut(r, "=")
@@ -84,6 +86,9 @@ func run(listen, admin string, routes []string, log *slog.Logger) error {
 	// in-flight requests finish for up to 10 seconds.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if controlPlane != "" {
+		go router.Watch(ctx, strings.TrimRight(controlPlane, "/"), table, log)
+	}
 	select {
 	case err := <-errc:
 		return err

@@ -1,0 +1,91 @@
+package router
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"sync"
+	"testing"
+	"time"
+)
+
+// fakeControlPlane serves /v1/routes from a table the test changes.
+type fakeControlPlane struct {
+	mu      sync.Mutex
+	epoch   string
+	version uint64
+	routes  map[string]string
+	down    bool
+}
+
+func (f *fakeControlPlane) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.down {
+		http.Error(w, "down", http.StatusServiceUnavailable)
+		return
+	}
+	json.NewEncoder(w).Encode(map[string]any{"epoch": f.epoch, "version": f.version, "routes": f.routes})
+}
+
+func (f *fakeControlPlane) set(epoch string, version uint64, routes map[string]string, down bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.epoch, f.version, f.routes, f.down = epoch, version, routes, down
+}
+
+func waitFor(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		if ok() {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
+func TestWatchFollowsControlPlane(t *testing.T) {
+	cp := &fakeControlPlane{}
+	cp.set("e1", 1, map[string]string{"a.localhost": "http://127.0.0.1:9001"}, false)
+	srv := httptest.NewServer(cp)
+	defer srv.Close()
+
+	table := NewTable()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go Watch(ctx, srv.URL, table, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	waitFor(t, "first table", func() bool { _, err := table.Lookup("a.localhost"); return err == nil })
+
+	cp.set("e1", 2, map[string]string{"b.localhost": "http://127.0.0.1:9002"}, false)
+	waitFor(t, "update replaces the table", func() bool {
+		_, errA := table.Lookup("a.localhost")
+		_, errB := table.Lookup("b.localhost")
+		return errA != nil && errB == nil
+	})
+
+	// Control plane down: keep serving the last table.
+	cp.set("e1", 2, nil, true)
+	time.Sleep(300 * time.Millisecond)
+	if _, err := table.Lookup("b.localhost"); err != nil {
+		t.Fatal("routes dropped while the control plane was down")
+	}
+
+	// Control plane restarted: new epoch, versions from zero again.
+	cp.set("e2", 1, map[string]string{"c.localhost": "http://127.0.0.1:9003"}, false)
+	waitFor(t, "table from the restarted control plane", func() bool { _, err := table.Lookup("c.localhost"); return err == nil })
+}
+
+func TestReplaceSkipsInvalid(t *testing.T) {
+	table := NewTable()
+	err := table.Replace(map[string]*url.URL{"ok.localhost": mustURL(t, "http://127.0.0.1:1"), "bad.localhost": {}})
+	if err == nil || table.Len() != 1 {
+		t.Fatalf("err = %v, len = %d", err, table.Len())
+	}
+}

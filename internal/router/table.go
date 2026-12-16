@@ -7,6 +7,7 @@ package router
 
 import (
 	"errors"
+	"fmt"
 	"net"
 	"net/url"
 	"strings"
@@ -69,6 +70,28 @@ func (t *Table) Lookup(host string) (*url.URL, error) {
 		return nil, ErrNoRoute
 	}
 	return backend, nil
+}
+
+// Replace swaps in a whole new set of routes at once, so a request never sees
+// half of an update. Invalid entries are skipped and reported.
+func (t *Table) Replace(routes map[string]*url.URL) error {
+	next := make(map[string]*url.URL, len(routes))
+	var errs []error
+	for host, backend := range routes {
+		h, err := normalizeHost(host)
+		if err == nil && (backend == nil || backend.Scheme == "" || backend.Host == "") {
+			err = errors.New("router: backend must be an absolute URL")
+		}
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%q: %w", host, err))
+			continue
+		}
+		next[h] = backend
+	}
+	t.mu.Lock()
+	t.routes = next
+	t.mu.Unlock()
+	return errors.Join(errs...)
 }
 
 // Len reports how many routes the table holds.
