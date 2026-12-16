@@ -1,0 +1,18 @@
+# Local development: the edge router in front of a sample app.
+#   docker compose up --build
+#   curl -H "Host: notes.localhost" localhost:8080
+# Postgres joins here in M1, when the control plane starts storing state.
+services:
+  router:
+    build:
+      context: .
+      dockerfile: deploy/router.Dockerfile
+    command: ["--listen", ":8080", "--admin", ":8081", "--route", "notes.localhost=http://sample-app:80"]
+    ports:
+      - "8080:8080"
+      - "8081:8081"
+    depends_on:
+      - sample-app
+
+  sample-app:
+    image: nginx:1.27-alpine
