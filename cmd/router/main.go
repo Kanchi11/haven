@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/Kanchi11/haven/internal/auth"
+	"github.com/Kanchi11/haven/internal/ratelimit"
 	"github.com/Kanchi11/haven/internal/router"
 	"github.com/Kanchi11/haven/internal/version"
 )
@@ -47,6 +48,8 @@ func main() {
 	issuer := flag.String("oidc-issuer", "", "OpenID Connect provider, e.g. https://accounts.google.com")
 	clientID := flag.String("oidc-client-id", "", "OAuth client ID from the provider")
 	consoleDir := flag.String("console-dir", "", "the built dashboard (web/dist), served at console.<domain>")
+	rate := flag.Float64("rate", 50, "requests per second each user may send to each app (0: no limit)")
+	burst := flag.Float64("burst", 100, "short bursts allowed above --rate")
 	var routes routeFlags
 	flag.Var(&routes, "route", "host=backend URL; repeatable (testing without a control plane; no login wall)")
 	flag.Parse()
@@ -54,7 +57,7 @@ func main() {
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	opts := options{listen: *listen, admin: *admin, controlPlane: *controlPlane, routes: routes, data: *data,
 		domain: *domain, publicPort: *publicPort, https: *https, devLogin: *devLogin,
-		issuer: *issuer, clientID: *clientID, clientSecret: os.Getenv("HAVEN_OIDC_CLIENT_SECRET"), consoleDir: *consoleDir}
+		issuer: *issuer, clientID: *clientID, clientSecret: os.Getenv("HAVEN_OIDC_CLIENT_SECRET"), consoleDir: *consoleDir, rate: *rate, burst: *burst}
 	if err := run(opts, log); err != nil {
 		log.Error("router stopped", "err", err)
 		os.Exit(1)
@@ -70,6 +73,7 @@ type options struct {
 	issuer, clientID            string
 	clientSecret                string // from HAVEN_OIDC_CLIENT_SECRET, never a flag (flags show in ps)
 	consoleDir                  string
+	rate, burst                 float64
 }
 
 func run(o options, log *slog.Logger) error {
@@ -126,6 +130,10 @@ func run(o options, log *slog.Logger) error {
 		if err != nil {
 			return fmt.Errorf("bad --control-plane: %w", err)
 		}
+		if o.rate > 0 {
+			gate.AppLimit = ratelimit.New(o.rate, max(o.burst, 1))
+		}
+		gate.LoginLimit = ratelimit.New(1, 20) // sign-in attempts per client address
 		gate.Console = &router.Console{ControlPlane: cpURL, Token: secrets.InternalToken, Dir: o.consoleDir}
 		log.Info("console", "url", fmt.Sprintf("%s://console.%s:%d", scheme, o.domain, port), "files", o.consoleDir)
 		if gate.OIDC == nil && !o.devLogin {

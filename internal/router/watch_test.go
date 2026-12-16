@@ -18,7 +18,7 @@ type fakeControlPlane struct {
 	mu      sync.Mutex
 	epoch   string
 	version uint64
-	routes  map[string]string
+	routes  map[string][]string
 	down    bool
 }
 
@@ -36,7 +36,7 @@ func (f *fakeControlPlane) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(map[string]any{"epoch": f.epoch, "version": f.version, "routes": f.routes})
 }
 
-func (f *fakeControlPlane) set(epoch string, version uint64, routes map[string]string, down bool) {
+func (f *fakeControlPlane) set(epoch string, version uint64, routes map[string][]string, down bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.epoch, f.version, f.routes, f.down = epoch, version, routes, down
@@ -56,7 +56,7 @@ func waitFor(t *testing.T, what string, ok func() bool) {
 
 func TestWatchFollowsControlPlane(t *testing.T) {
 	cp := &fakeControlPlane{}
-	cp.set("e1", 1, map[string]string{"a.localhost": "http://127.0.0.1:9001"}, false)
+	cp.set("e1", 1, map[string][]string{"a.localhost": {"http://127.0.0.1:9001"}}, false)
 	srv := httptest.NewServer(cp)
 	defer srv.Close()
 
@@ -71,7 +71,7 @@ func TestWatchFollowsControlPlane(t *testing.T) {
 	waitFor(t, "first table", func() bool { _, err := table.Lookup("a.localhost"); return err == nil })
 	changes.Wait() // onChange ran
 
-	cp.set("e1", 2, map[string]string{"b.localhost": "http://127.0.0.1:9002"}, false)
+	cp.set("e1", 2, map[string][]string{"b.localhost": {"http://127.0.0.1:9002", "http://127.0.0.1:9012"}}, false)
 	waitFor(t, "update replaces the table", func() bool {
 		_, errA := table.Lookup("a.localhost")
 		_, errB := table.Lookup("b.localhost")
@@ -86,13 +86,13 @@ func TestWatchFollowsControlPlane(t *testing.T) {
 	}
 
 	// Control plane restarted: new epoch, versions from zero again.
-	cp.set("e2", 1, map[string]string{"c.localhost": "http://127.0.0.1:9003"}, false)
+	cp.set("e2", 1, map[string][]string{"c.localhost": {"http://127.0.0.1:9003"}}, false)
 	waitFor(t, "table from the restarted control plane", func() bool { _, err := table.Lookup("c.localhost"); return err == nil })
 }
 
 func TestReplaceSkipsInvalid(t *testing.T) {
 	table := NewTable()
-	err := table.Replace(map[string]*url.URL{"ok.localhost": mustURL(t, "http://127.0.0.1:1"), "bad.localhost": {}})
+	err := table.Replace(map[string][]*url.URL{"ok.localhost": {mustURL(t, "http://127.0.0.1:1")}, "bad.localhost": {{}}})
 	if err == nil || table.Len() != 1 {
 		t.Fatalf("err = %v, len = %d", err, table.Len())
 	}

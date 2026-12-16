@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Kanchi11/haven/internal/auth"
+	"github.com/Kanchi11/haven/internal/ratelimit"
 )
 
 // Gate is the login wall in front of every app. Every request to an app's
@@ -40,7 +41,12 @@ type Gate struct {
 	OIDC     *auth.OIDC   // nil: no provider configured
 	DevLogin bool         // password-less sign-in form; development only
 	Console  http.Handler // the dashboard at console.<Domain>; nil: none
-	Log      *slog.Logger
+
+	// AppLimit caps each user's requests to each app; LoginLimit caps
+	// sign-in attempts per client address. nil: no limit.
+	AppLimit   *ratelimit.Limiter
+	LoginLimit *ratelimit.Limiter
+	Log        *slog.Logger
 
 	nonces *auth.Nonces
 	cache  sync.Map // "email\x00app" -> cacheEntry
@@ -115,6 +121,12 @@ func (g *Gate) Wrap(next http.Handler) http.Handler {
 			return
 		}
 		if host == g.loginHost() {
+			// Each sign-in attempt costs a token: slows guessing and floods.
+			if r.Method == http.MethodPost || r.URL.Path == "/oidc/callback" {
+				if !g.allow(w, g.LoginLimit, "ip\x00"+clientIP(r)) {
+					return
+				}
+			}
 			g.serveLogin(w, r)
 			return
 		}
@@ -158,9 +170,36 @@ func (g *Gate) Wrap(next http.Handler) http.Handler {
 				"Ask its owner to run: haven share "+app+" "+email, g.url(host, logoutPath), "Sign in as someone else")
 			return
 		}
+		if !g.allow(w, g.AppLimit, email+"\x00"+app) {
+			return
+		}
 		r.Header.Set(userHeader, email)
 		next.ServeHTTP(w, r)
 	})
+}
+
+// allow applies limiter l to key, answering 429 with Retry-After if refused.
+func (g *Gate) allow(w http.ResponseWriter, l *ratelimit.Limiter, key string) bool {
+	if l == nil {
+		return true
+	}
+	ok, wait := l.Allow(key)
+	if !ok {
+		w.Header().Set("Retry-After", strconv.Itoa(int(wait.Seconds())+1))
+		http.Error(w, "too many requests; slow down", http.StatusTooManyRequests)
+	}
+	return ok
+}
+
+// clientIP is the address the request came from. The router is the edge, so
+// it uses the connection's address, never a client-supplied header (a load
+// balancer in front would need its X-Forwarded-For trusted explicitly).
+func clientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
 }
 
 // stripIdentityHeaders removes X-Haven-User in every spelling an app server

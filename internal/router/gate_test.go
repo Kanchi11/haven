@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/Kanchi11/haven/internal/auth"
+	"github.com/Kanchi11/haven/internal/ratelimit"
 )
 
 // fakeAccess is the control plane: who may view which app.
@@ -420,5 +421,42 @@ func TestOIDCSignIn(t *testing.T) {
 	resp, _ = get(t, env.browser(t), env.u("login.localhost", "/oidc/callback?code=c1&state=forged"))
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Errorf("no state cookie: %d", resp.StatusCode)
+	}
+}
+
+func TestRateLimits(t *testing.T) {
+	env := newGate(t, func(g *Gate) {
+		g.AppLimit = ratelimit.New(1, 3)
+		g.LoginLimit = ratelimit.New(0.001, 4)
+	})
+	env.access.set("sam@x.com", "notes", true)
+	env.access.set("kay@x.com", "notes", true)
+	sam := env.browser(t)
+	env.devSignIn(t, sam, env.u("notes.localhost", "/"), "sam@x.com") // the first token
+	var last *http.Response
+	for i := 0; i < 3; i++ {
+		last, _ = get(t, sam, env.u("notes.localhost", "/"))
+	}
+	if last.StatusCode != http.StatusTooManyRequests || last.Header.Get("Retry-After") == "" {
+		t.Fatalf("over the limit: %d, Retry-After %q", last.StatusCode, last.Header.Get("Retry-After"))
+	}
+	// Another user is not affected by Sam's traffic.
+	kay := env.browser(t)
+	if resp, body := env.devSignIn(t, kay, env.u("notes.localhost", "/"), "kay@x.com"); resp.StatusCode != 200 {
+		t.Fatalf("kay: %d %s", resp.StatusCode, body)
+	}
+	// Sign-in attempts are limited per address: the two sign-ins above
+	// used 2 of 4; flood the form.
+	limited := false
+	for i := 0; i < 5; i++ {
+		resp, err := env.browser(t).PostForm(env.u("login.localhost", "/dev"), url.Values{"csrf": {"x"}, "email": {"a@b.co"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		limited = limited || resp.StatusCode == http.StatusTooManyRequests
+	}
+	if !limited {
+		t.Fatal("sign-in attempts were not limited")
 	}
 }

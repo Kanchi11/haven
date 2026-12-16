@@ -17,31 +17,44 @@ import (
 // ErrNoRoute is returned when no app is registered for a hostname.
 var ErrNoRoute = errors.New("router: no app for this host")
 
-// Table maps hostnames to backend URLs. It is safe for concurrent use: many
-// requests read it at once while the control plane occasionally updates it,
-// so reads take a shared lock and updates an exclusive one.
+// Table maps hostnames to pools of running app copies. It is safe for
+// concurrent use: many requests read it at once while the control plane
+// occasionally updates it, so reads take a shared lock and updates an
+// exclusive one.
 type Table struct {
 	mu     sync.RWMutex
-	routes map[string]*url.URL
+	routes map[string]*Pool
 }
 
 // NewTable returns an empty routing table.
 func NewTable() *Table {
-	return &Table{routes: make(map[string]*url.URL)}
+	return &Table{routes: make(map[string]*Pool)}
 }
 
-// Set points host at backend, replacing any earlier route for that host.
-func (t *Table) Set(host string, backend *url.URL) error {
+func validBackend(u *url.URL) error {
+	if u == nil || u.Scheme == "" || u.Host == "" {
+		return errors.New("router: backend must be an absolute URL")
+	}
+	return nil
+}
+
+// Set points host at backends, replacing any earlier route for that host.
+func (t *Table) Set(host string, backends ...*url.URL) error {
 	h, err := normalizeHost(host)
 	if err != nil {
 		return err
 	}
-	if backend == nil || backend.Scheme == "" || backend.Host == "" {
-		return errors.New("router: backend must be an absolute URL")
+	if len(backends) == 0 {
+		return errors.New("router: no backends")
+	}
+	for _, b := range backends {
+		if err := validBackend(b); err != nil {
+			return err
+		}
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.routes[h] = backend
+	t.routes[h] = NewPool(backends...)
 	return nil
 }
 
@@ -56,41 +69,60 @@ func (t *Table) Delete(host string) {
 	delete(t.routes, h)
 }
 
-// Lookup returns the backend for host. The host may include a port, as in a
+// Lookup returns the pool for host. The host may include a port, as in a
 // request's Host header ("app.localhost:8080"); the port is ignored.
-func (t *Table) Lookup(host string) (*url.URL, error) {
+func (t *Table) Lookup(host string) (*Pool, error) {
 	h, err := normalizeHost(host)
 	if err != nil {
 		return nil, err
 	}
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-	backend, ok := t.routes[h]
+	p, ok := t.routes[h]
 	if !ok {
 		return nil, ErrNoRoute
 	}
-	return backend, nil
+	return p, nil
 }
 
-// Replace swaps in a whole new set of routes at once, so a request never sees
-// half of an update. Invalid entries are skipped and reported.
-func (t *Table) Replace(routes map[string]*url.URL) error {
-	next := make(map[string]*url.URL, len(routes))
+// Replace swaps in a whole new set of routes at once, so a request never
+// sees half of an update. A target whose address is unchanged keeps its
+// in-flight count and ejection state. Invalid entries are skipped and
+// reported.
+func (t *Table) Replace(routes map[string][]*url.URL) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	next := make(map[string]*Pool, len(routes))
 	var errs []error
-	for host, backend := range routes {
+	for host, backends := range routes {
 		h, err := normalizeHost(host)
-		if err == nil && (backend == nil || backend.Scheme == "" || backend.Host == "") {
-			err = errors.New("router: backend must be an absolute URL")
-		}
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%q: %w", host, err))
 			continue
 		}
-		next[h] = backend
+		old := map[string]*Target{}
+		if p := t.routes[h]; p != nil {
+			for _, tg := range p.targets {
+				old[tg.URL.String()] = tg
+			}
+		}
+		pool := &Pool{}
+		for _, b := range backends {
+			if err := validBackend(b); err != nil {
+				errs = append(errs, fmt.Errorf("%q: %w", host, err))
+				continue
+			}
+			if tg, ok := old[b.String()]; ok {
+				pool.targets = append(pool.targets, tg)
+			} else {
+				pool.targets = append(pool.targets, &Target{URL: b})
+			}
+		}
+		if len(pool.targets) > 0 {
+			next[h] = pool
+		}
 	}
-	t.mu.Lock()
 	t.routes = next
-	t.mu.Unlock()
 	return errors.Join(errs...)
 }
 

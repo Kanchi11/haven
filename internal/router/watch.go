@@ -55,10 +55,12 @@ func Watch(ctx context.Context, controlPlane, token string, table *Table, log *s
 			}
 			continue
 		}
-		routes := make(map[string]*url.URL, len(next.Routes))
-		for host, backend := range next.Routes {
-			if b, err := url.Parse(backend); err == nil {
-				routes[host] = b
+		routes := make(map[string][]*url.URL, len(next.Routes))
+		for host, backends := range next.Routes {
+			for _, backend := range backends {
+				if b, err := url.Parse(backend); err == nil {
+					routes[host] = append(routes[host], b)
+				}
 			}
 		}
 		if err := table.Replace(routes); err != nil {
@@ -73,9 +75,9 @@ func Watch(ctx context.Context, controlPlane, token string, table *Table, log *s
 }
 
 type routesResponse struct {
-	Epoch   string            `json:"epoch"`
-	Version uint64            `json:"version"`
-	Routes  map[string]string `json:"routes"`
+	Epoch   string              `json:"epoch"`
+	Version uint64              `json:"version"`
+	Routes  map[string][]string `json:"routes"` // host -> running copies
 }
 
 func fetchRoutes(ctx context.Context, client *http.Client, u, token string) (routesResponse, error) {

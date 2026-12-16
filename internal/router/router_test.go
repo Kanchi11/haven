@@ -29,7 +29,7 @@ func TestLookupNormalizesHost(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Lookup(%q): %v", host, err)
 		}
-		if got.Host != "127.0.0.1:9001" {
+		if got.Targets()[0].URL.Host != "127.0.0.1:9001" {
 			t.Fatalf("Lookup(%q) = %v", host, got)
 		}
 	}

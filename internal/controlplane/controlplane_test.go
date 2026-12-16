@@ -130,11 +130,11 @@ func deploy(t *testing.T, s *Server, api *httptest.Server, app string, files map
 func fetch(t *testing.T, s *Server, app, path string) (string, error) {
 	t.Helper()
 	routes, _ := s.Routes()
-	backend, ok := routes[s.Host(app)]
-	if !ok {
+	backends, ok := routes[s.Host(app)]
+	if !ok || len(backends) == 0 {
 		return "", fmt.Errorf("no route for %s", app)
 	}
-	resp, err := http.Get(backend + path)
+	resp, err := http.Get(backends[0] + path)
 	if err != nil {
 		return "", err
 	}
@@ -192,7 +192,7 @@ func TestRedeploySwapsWithoutGap(t *testing.T) {
 		t.Fatalf("v1: %s %s", r1.Status, r1.Error)
 	}
 	routes, _ := s.Routes()
-	oldBackend := routes[s.Host("site")]
+	oldBackend := routes[s.Host("site")][0]
 
 	// Hit the app continuously during the second deploy: every request must
 	// succeed with v1 or v2, never fail.
@@ -262,7 +262,7 @@ func TestCrashedAppIsRestarted(t *testing.T) {
 	s, api := newServer(t, t.TempDir())
 	deploy(t, s, api, "crashy", map[string]string{"Procfile": pyServer, "index.html": "alive"})
 	routes, _ := s.Routes()
-	first := routes[s.Host("crashy")]
+	first := routes[s.Host("crashy")][0]
 
 	s.mu.Lock()
 	inst := s.running["crashy"].inst
@@ -271,12 +271,12 @@ func TestCrashedAppIsRestarted(t *testing.T) {
 
 	eventually(t, "route removed after crash", 3*time.Second, func() bool {
 		r, _ := s.Routes()
-		return r[s.Host("crashy")] == ""
+		return len(r[s.Host("crashy")]) == 0
 	})
 	eventually(t, "restarted on a new port", 10*time.Second, func() bool {
 		r, _ := s.Routes()
 		b := r[s.Host("crashy")]
-		return b != "" && b != first
+		return len(b) == 1 && b[0] != first
 	})
 	if body, err := fetch(t, s, "crashy", "/"); err != nil || body != "alive" {
 		t.Fatalf("after restart: %q %v", body, err)
@@ -342,7 +342,7 @@ func TestWaitRoutesLongPoll(t *testing.T) {
 	if _, got := s.WaitRoutes(context.Background(), "old-epoch", v+100); got != v {
 		t.Fatalf("new epoch should answer at once with version %d, got %d", v, got)
 	}
-	done := make(chan map[string]string)
+	done := make(chan map[string][]string)
 	go func() {
 		// Like the router: keep long-polling from the last version seen.
 		after := v
@@ -358,7 +358,7 @@ func TestWaitRoutesLongPoll(t *testing.T) {
 	deploy(t, s, api, "watched", map[string]string{"index.html": "x"})
 	select {
 	case r := <-done:
-		if r[s.Host("watched")] == "" {
+		if len(r[s.Host("watched")]) == 0 {
 			t.Fatalf("woke without the new route: %v", r)
 		}
 	case <-time.After(5 * time.Second):

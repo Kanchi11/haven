@@ -689,19 +689,20 @@ func (d deadInstance) Stop(_ context.Context) error { return nil }
 
 // ---- routes
 
-// Routes returns the routing table (host -> backend URL) and its version.
-func (s *Server) Routes() (map[string]string, uint64) {
+// Routes returns the routing table (host -> URLs of the app's running
+// copies) and its version.
+func (s *Server) Routes() (map[string][]string, uint64) {
 	s.routesMu.Lock()
 	v := s.routesVersion
 	s.routesMu.Unlock()
-	routes := map[string]string{}
+	routes := map[string][]string{}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for app, r := range s.running {
 		if isDone(r.inst) {
 			continue
 		}
-		routes[s.Host(app)] = fmt.Sprintf("http://127.0.0.1:%d", r.inst.Port())
+		routes[s.Host(app)] = append(routes[s.Host(app)], fmt.Sprintf("http://127.0.0.1:%d", r.inst.Port()))
 	}
 	return routes, v
 }
@@ -715,7 +716,7 @@ func (s *Server) Epoch() string { return s.epoch }
 // server stops, then returns the current table. This is a long poll: the
 // router keeps one request open and hears about changes at once. A caller
 // with a different epoch gets the table at once.
-func (s *Server) WaitRoutes(ctx context.Context, epoch string, after uint64) (map[string]string, uint64) {
+func (s *Server) WaitRoutes(ctx context.Context, epoch string, after uint64) (map[string][]string, uint64) {
 	s.routesMu.Lock()
 	v, ch := s.routesVersion, s.routesChanged
 	s.routesMu.Unlock()
