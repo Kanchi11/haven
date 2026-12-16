@@ -2,15 +2,17 @@
 
 A cloud for small software: a safe home for the tools people build with coding agents. One command gives an app a URL, a login wall and a share button, so a team can use it as easily as a shared document. Every app is treated as untrusted code and runs isolated.
 
-> Status: **M3, app services.** Every app gets storage that survives redeploys (a SQLite file), encrypted secrets, searchable live logs and an audit trail. M2 put every app behind a login wall with Google-Doc-style sharing; M1 gave `haven deploy` with zero-downtime releases and crash restarts. The web dashboard (M4) comes next. See the [milestones](docs/design.md#milestones).
+> Status: **M4, the web console.** A React and TypeScript dashboard at `console.localhost` for apps, releases, live logs, sharing, secrets and the audit trail, tested end to end in a real browser. Before it: storage, encrypted secrets and a log store built from scratch (M3); a login wall with Google-Doc-style sharing (M2); one-command deploys with zero-downtime releases and crash restarts (M1). Many machines (M5) come next. See the [milestones](docs/design.md#milestones).
 
 ## Try it
 
-Requires Go 1.24+ and Python 3 (for Python apps).
+Requires Go 1.24+, Node 22 (for the console) and Python 3 (for Python apps).
 
 ```bash
-make test     # unit and integration tests, with the race detector
+make test     # Go unit and integration tests, with the race detector
+make web      # builds the console once
 make dev      # runs the control plane (havend) and the router, with password-less dev sign-in
+make e2e      # end-to-end tests in Chrome against a real Haven
 ```
 
 In another terminal:
@@ -21,6 +23,8 @@ In another terminal:
 ./bin/haven share notes sam@example.com
 ./bin/haven access notes
 ```
+
+Open **`http://console.localhost:8080`** for the dashboard: your apps, releases and build logs, live logs, sharing, secrets and the audit trail.
 
 Open `http://notes.localhost:8080` in Chrome and sign in as `sam@example.com`: you are in, and every note you add records that it was you. Sign in as anyone else: no access. `haven unshare notes sam@example.com` locks Sam out again at once. Redeploy: the notes are still there.
 
@@ -71,11 +75,13 @@ haven deploy ──upload──▶ havend (control plane)          router :8080
 - **Zanzibar-style permissions:** sharing is stored as relation tuples (`app:notes#viewer@domain:example.com`), so groups, domains and "anyone" are data, not code. Checks are cycle-safe, fail closed, and run in microseconds.
 - **A log store built from scratch** ([ADR 0005](docs/adr/0005-app-services.md)): segmented append-only files with checksummed records, crash recovery, a sparse time index (the last minute of 200,000 lines in 40 µs) and live following over server-sent events. Secret values are redacted before anything is stored.
 - **Envelope encryption for secrets:** a data key per app, wrapped by a master key, AES-256-GCM bound to the app and name.
+- **The console is a backend-for-frontend at the edge** ([ADR 0006](docs/adr/0006-web-console.md)): the router forwards its API calls on behalf of the signed-in user, so no token reaches the browser. Strict Content-Security-Policy (no inline scripts, enforced by an end-to-end test), a CSRF header on every change, and untrusted data rendered only as text.
 - **Uploads are untrusted:** archives are unpacked with path checks, no links, and size and file limits; `.env` files are never uploaded; apps get a short allow-list of environment variables.
 
 ## Layout
 
 ```
+web/                    the console: React, TypeScript, Vite; Vitest and Playwright tests
 cmd/haven/              CLI for people and coding agents
 cmd/havend/             control plane binary
 cmd/router/             edge router binary
@@ -88,7 +94,7 @@ internal/logstore/      append-only log store (app logs and audit)
 internal/vault/         envelope encryption for secrets
 internal/runtime/       starts, health-checks and stops app processes
 internal/store/         state, saved atomically
-internal/router/        routing table, reverse proxy, route watch, login wall
+internal/router/        routing table, reverse proxy, route watch, login wall, console host
 internal/version/       build version
 deploy/             container images
 docs/               design notes and architecture decision records

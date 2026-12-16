@@ -201,7 +201,7 @@ func (s *Server) appLock(app string) *sync.Mutex {
 
 var appName = regexp.MustCompile(`^[a-z]([a-z0-9-]{0,38}[a-z0-9])?$`)
 
-var reserved = map[string]bool{"www": true, "api": true, "admin": true, "haven": true, "login": true, "auth": true}
+var reserved = map[string]bool{"www": true, "api": true, "admin": true, "haven": true, "login": true, "auth": true, "console": true}
 
 // ValidName reports whether name can be an app name (a DNS label: it becomes
 // part of a hostname).

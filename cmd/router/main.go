@@ -46,6 +46,7 @@ func main() {
 	devLogin := flag.Bool("dev-login", false, "allow password-less sign-in (your own machine only)")
 	issuer := flag.String("oidc-issuer", "", "OpenID Connect provider, e.g. https://accounts.google.com")
 	clientID := flag.String("oidc-client-id", "", "OAuth client ID from the provider")
+	consoleDir := flag.String("console-dir", "", "the built dashboard (web/dist), served at console.<domain>")
 	var routes routeFlags
 	flag.Var(&routes, "route", "host=backend URL; repeatable (testing without a control plane; no login wall)")
 	flag.Parse()
@@ -53,7 +54,7 @@ func main() {
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	opts := options{listen: *listen, admin: *admin, controlPlane: *controlPlane, routes: routes, data: *data,
 		domain: *domain, publicPort: *publicPort, https: *https, devLogin: *devLogin,
-		issuer: *issuer, clientID: *clientID, clientSecret: os.Getenv("HAVEN_OIDC_CLIENT_SECRET")}
+		issuer: *issuer, clientID: *clientID, clientSecret: os.Getenv("HAVEN_OIDC_CLIENT_SECRET"), consoleDir: *consoleDir}
 	if err := run(opts, log); err != nil {
 		log.Error("router stopped", "err", err)
 		os.Exit(1)
@@ -68,6 +69,7 @@ type options struct {
 	https, devLogin             bool
 	issuer, clientID            string
 	clientSecret                string // from HAVEN_OIDC_CLIENT_SECRET, never a flag (flags show in ps)
+	consoleDir                  string
 }
 
 func run(o options, log *slog.Logger) error {
@@ -120,6 +122,12 @@ func run(o options, log *slog.Logger) error {
 			}
 			log.Info("sign-in provider ready", "issuer", o.issuer, "redirect_uri", redirect)
 		}
+		cpURL, err := url.Parse(strings.TrimRight(controlPlane, "/"))
+		if err != nil {
+			return fmt.Errorf("bad --control-plane: %w", err)
+		}
+		gate.Console = &router.Console{ControlPlane: cpURL, Token: secrets.InternalToken, Dir: o.consoleDir}
+		log.Info("console", "url", fmt.Sprintf("%s://console.%s:%d", scheme, o.domain, port), "files", o.consoleDir)
 		if gate.OIDC == nil && !o.devLogin {
 			log.Warn("no sign-in method: start with --oidc-issuer, or --dev-login on your own machine")
 		}

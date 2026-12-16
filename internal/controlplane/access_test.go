@@ -229,3 +229,38 @@ func TestDeleteRemovesPermissions(t *testing.T) {
 		t.Errorf("reusing a deleted name: %d", code)
 	}
 }
+
+func TestOnBehalfOfNeedsTheInternalToken(t *testing.T) {
+	s, api := newServer(t, t.TempDir())
+	onBehalf := func(tok, as, path string) (int, map[string]any) {
+		req, _ := http.NewRequest(http.MethodGet, api.URL+path, nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("X-Haven-On-Behalf-Of", as)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		json.NewDecoder(resp.Body).Decode(&out)
+		return resp.StatusCode, out
+	}
+	internal := s.secrets.InternalToken
+	if code, out := onBehalf(internal, "Sam@Example.com", "/v1/whoami"); code != 200 || out["email"] != "sam@example.com" {
+		t.Fatalf("console acting for sam: %d %v", code, out)
+	}
+	// A user's token cannot act for someone else.
+	if _, out := onBehalf(apiToken, "boss@example.com", "/v1/whoami"); out["email"] != owner {
+		t.Fatalf("user token with on-behalf header: %v", out)
+	}
+	// Acting for a user drops the router's own powers.
+	if code, _ := onBehalf(internal, "sam@example.com", "/v1/routes"); code != http.StatusUnauthorized {
+		t.Errorf("on-behalf call reached an internal endpoint: %d", code)
+	}
+	if code, _ := onBehalf(internal, "not an email", "/v1/whoami"); code != http.StatusUnauthorized {
+		t.Errorf("bad on-behalf value: %d", code)
+	}
+	if err := ValidName("console"); err == nil {
+		t.Error("an app may be called console")
+	}
+}

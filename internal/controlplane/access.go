@@ -68,6 +68,14 @@ func (s *Server) identify(r *http.Request) Who {
 		return Who{}
 	}
 	if subtle.ConstantTimeCompare([]byte(tok), []byte(s.secrets.InternalToken)) == 1 {
+		// The router's console acting for a signed-in user: that user, with
+		// that user's permissions, and not the router's internal powers.
+		if onBehalf := r.Header.Get("X-Haven-On-Behalf-Of"); onBehalf != "" {
+			if email := strings.ToLower(onBehalf); validEmail(email) {
+				return Who{Email: email}
+			}
+			return Who{}
+		}
 		return Who{Internal: true}
 	}
 	var who Who

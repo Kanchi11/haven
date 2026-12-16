@@ -10,6 +10,7 @@ permissions:
 
 jobs:
   test:
+    name: Go (format, vet, race tests, build)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -18,7 +19,7 @@ jobs:
           go-version-file: go.mod
       - name: Formatting
         run: |
-          unformatted=$(gofmt -l .)
+          unformatted=$(gofmt -l $(git ls-files '*.go'))
           if [ -n "$unformatted" ]; then echo "Run gofmt on:"; echo "$unformatted"; exit 1; fi
       - name: Vet
         run: go vet ./...
@@ -27,7 +28,60 @@ jobs:
       - name: Build
         run: go build ./...
 
+  web:
+    name: Console (typecheck, lint, unit tests, build)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm test
+      - run: npm run build
+
+  e2e:
+    name: End to end (real Haven, Playwright)
+    runs-on: ubuntu-latest
+    needs: [test, web]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: make build
+      - name: Build the console
+        working-directory: web
+        run: npm ci && npm run build
+      - name: Install the browser
+        working-directory: web
+        run: npx playwright install --with-deps chromium
+      - name: Run
+        working-directory: web
+        run: npx playwright test
+        env:
+          CI: "1"
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: playwright-report
+          path: web/playwright-report
+          retention-days: 7
+
   image:
+    name: Router image
     runs-on: ubuntu-latest
     needs: test
     steps:

@@ -30,8 +30,9 @@ Every app is treated as hostile: gVisor sandbox per app, cgroup limits, default-
 | M1 ✓ | Deploy one app on one machine | `haven deploy .` serves a Flask app |
 | M2 ✓ | Login and sharing | Sam can open the app, a stranger cannot |
 | M3 ✓ | App services: database, storage, secrets, logs | A to-do app that knows who added what |
-| M4 | Many machines: control plane, node agents, scheduler, sleep and wake | Kill a worker mid-request; apps move |
-| M5 | Isolation and safety | A malicious app cannot reach the metadata endpoint or a neighbour |
-| M6 | Cloud and operations: Terraform on AWS, TLS, CI/CD, tracing, load tests | One command builds the platform on AWS |
-| M7 | Agent-native: MCP server, repair agent | An agent builds and ships a tool to a teammate |
-| M8 | Launch: docs, demo video, open-source release, write-up | |
+| M4 ✓ | Web console: apps, live logs, sharing, secrets, audit | Share an app from the browser |
+| M5 | Many machines: control plane, node agents, scheduler, sleep and wake | Kill a worker mid-request; apps move |
+| M6 | Isolation and safety | A malicious app cannot reach the metadata endpoint or a neighbour |
+| M7 | Cloud, CI/CD and operations: Terraform on AWS, TLS, CI/CD, tracing, load tests | One command builds the platform on AWS |
+| M8 | Agent-native: MCP server, repair agent | An agent builds and ships a tool to a teammate |
+| M9 | Launch: docs, demo video, open-source release, write-up | |

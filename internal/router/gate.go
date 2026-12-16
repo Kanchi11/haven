@@ -37,8 +37,9 @@ type Gate struct {
 	Port     int    // public port, for URLs (80 or 443 is left out)
 	Scheme   string // "http" or "https"
 	Access   AccessChecker
-	OIDC     *auth.OIDC // nil: no provider configured
-	DevLogin bool       // password-less sign-in form; development only
+	OIDC     *auth.OIDC   // nil: no provider configured
+	DevLogin bool         // password-less sign-in form; development only
+	Console  http.Handler // the dashboard at console.<Domain>; nil: none
 	Log      *slog.Logger
 
 	nonces *auth.Nonces
@@ -62,6 +63,7 @@ const (
 	callbackPath  = "/_haven/callback"
 	logoutPath    = "/_haven/logout"
 	userHeader    = "X-Haven-User"
+	consoleName   = "console" // console.<domain> is the dashboard; no app may take the name
 )
 
 type cacheEntry struct {
@@ -132,7 +134,16 @@ func (g *Gate) Wrap(next http.Handler) http.Handler {
 		}
 		email, ok := g.session(r, sessionCookie, host)
 		if !ok {
+			if strings.HasPrefix(r.URL.Path, "/api/") {
+				http.Error(w, `{"error":"sign in required"}`, http.StatusUnauthorized)
+				return
+			}
 			g.toLogin(w, r, host)
+			return
+		}
+		if app == consoleName && g.Console != nil {
+			r.Header.Set(userHeader, email) // every signed-in user may open the console
+			g.Console.ServeHTTP(w, r)
 			return
 		}
 		allowed, err := g.canView(r.Context(), email, app)
