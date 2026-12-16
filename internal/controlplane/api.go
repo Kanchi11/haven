@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Kanchi11/haven/internal/archive"
@@ -27,35 +28,62 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Write([]byte("ok " + version.Version + "\n"))
 	})
-	mux.HandleFunc("POST /v1/apps/{app}/releases", s.handleUpload)
-	mux.HandleFunc("GET /v1/apps", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{"apps": s.Apps()})
-	})
-	mux.HandleFunc("GET /v1/apps/{app}", func(w http.ResponseWriter, r *http.Request) {
-		info, err := s.App(r.PathValue("app"))
+	mux.HandleFunc("POST /v1/apps/{app}/releases", s.user(s.handleUpload))
+	mux.HandleFunc("GET /v1/whoami", s.user(func(w http.ResponseWriter, _ *http.Request, email string) {
+		writeJSON(w, http.StatusOK, map[string]string{"email": email})
+	}))
+	mux.HandleFunc("POST /v1/logout", s.user(func(w http.ResponseWriter, r *http.Request, _ string) {
+		_, tok, _ := strings.Cut(r.Header.Get("Authorization"), " ")
+		if err := s.RevokeToken(tok); err != nil {
+			writeError(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	mux.HandleFunc("GET /v1/apps", s.user(func(w http.ResponseWriter, _ *http.Request, email string) {
+		writeJSON(w, http.StatusOK, map[string]any{"apps": s.Apps(email)})
+	}))
+	mux.HandleFunc("GET /v1/apps/{app}", s.user(func(w http.ResponseWriter, r *http.Request, email string) {
+		app := r.PathValue("app")
+		if !s.allow(w, email, app, "view") {
+			return
+		}
+		info, err := s.App(app)
 		if err != nil {
 			writeError(w, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, info)
-	})
-	mux.HandleFunc("DELETE /v1/apps/{app}", func(w http.ResponseWriter, r *http.Request) {
-		if err := s.DeleteApp(r.PathValue("app")); err != nil {
+	}))
+	mux.HandleFunc("DELETE /v1/apps/{app}", s.user(func(w http.ResponseWriter, r *http.Request, email string) {
+		app := r.PathValue("app")
+		if !s.allow(w, email, app, "share") {
+			return
+		}
+		if err := s.DeleteApp(app); err != nil {
 			writeError(w, err)
 			return
 		}
+		s.cfg.Log.Info("app deleted", "app", app, "by", email)
 		w.WriteHeader(http.StatusNoContent)
-	})
-	mux.HandleFunc("GET /v1/apps/{app}/releases/{id}", func(w http.ResponseWriter, r *http.Request) {
-		rel, err := s.Release(r.PathValue("app"), r.PathValue("id"))
+	}))
+	mux.HandleFunc("GET /v1/apps/{app}/releases/{id}", s.user(func(w http.ResponseWriter, r *http.Request, email string) {
+		app := r.PathValue("app")
+		if !s.allow(w, email, app, "deploy") {
+			return
+		}
+		rel, err := s.Release(app, r.PathValue("id"))
 		if err != nil {
 			writeError(w, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, rel)
-	})
-	mux.HandleFunc("GET /v1/apps/{app}/releases/{id}/log", func(w http.ResponseWriter, r *http.Request) {
+	}))
+	mux.HandleFunc("GET /v1/apps/{app}/releases/{id}/log", s.user(func(w http.ResponseWriter, r *http.Request, email string) {
 		app, id := r.PathValue("app"), r.PathValue("id")
+		if !s.allow(w, email, app, "deploy") {
+			return
+		}
 		if _, err := s.Release(app, id); err != nil {
 			writeError(w, err)
 			return
@@ -69,34 +97,54 @@ func (s *Server) Handler() http.Handler {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.Header().Set("X-Log-Offset", strconv.FormatInt(next, 10))
 		w.Write(b)
-	})
-	mux.HandleFunc("GET /v1/apps/{app}/logs", func(w http.ResponseWriter, r *http.Request) {
+	}))
+	mux.HandleFunc("GET /v1/apps/{app}/logs", s.user(func(w http.ResponseWriter, r *http.Request, email string) {
+		app := r.PathValue("app")
+		if !s.allow(w, email, app, "deploy") {
+			return
+		}
 		tail, err := strconv.ParseInt(r.URL.Query().Get("tail"), 10, 64)
 		if err != nil || tail <= 0 {
 			tail = 64 << 10
 		}
-		b, err := s.AppLog(r.PathValue("app"), min(tail, 1<<20))
+		b, err := s.AppLog(app, min(tail, 1<<20))
 		if err != nil {
 			writeError(w, err)
 			return
 		}
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.Write(b)
-	})
-	mux.HandleFunc("GET /v1/routes", func(w http.ResponseWriter, r *http.Request) {
+	}))
+	mux.HandleFunc("GET /v1/apps/{app}/access", s.user(s.handleGetAccess))
+	mux.HandleFunc("POST /v1/apps/{app}/access", s.user(s.handleChangeAccess))
+
+	// For the router only.
+	mux.HandleFunc("GET /v1/routes", s.internal(func(w http.ResponseWriter, r *http.Request) {
 		after, _ := strconv.ParseUint(r.URL.Query().Get("after"), 10, 64)
 		ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
 		defer cancel()
 		routes, v := s.WaitRoutes(ctx, r.URL.Query().Get("epoch"), after)
 		writeJSON(w, http.StatusOK, map[string]any{"epoch": s.Epoch(), "version": v, "routes": routes})
-	})
+	}))
+	mux.HandleFunc("GET /v1/check", s.internal(s.handleCheck))
+	mux.HandleFunc("POST /v1/tokens", s.internal(s.handleMintToken))
+	mux.HandleFunc("POST /v1/dev/token", s.handleDevToken)
 	return mux
 }
 
-func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request, email string) {
 	app := r.PathValue("app")
 	if err := ValidName(app); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	// Under the app's lock, so two people cannot both claim a new name.
+	lock := s.appLock(app)
+	lock.Lock()
+	status, err := s.claimOrAuthorize(app, email)
+	lock.Unlock()
+	if err != nil {
+		writeJSON(w, status, map[string]string{"error": err.Error()})
 		return
 	}
 	id, src, err := s.NewReleaseDir(app)

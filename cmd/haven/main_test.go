@@ -2,10 +2,12 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,16 +17,29 @@ import (
 	"github.com/Kanchi11/haven/internal/controlplane"
 )
 
+// newCLI starts a control plane (dev login on) and returns a CLI signed in
+// as kay@example.com.
 func newCLI(t *testing.T) (*cli, *bytes.Buffer, *bytes.Buffer) {
 	t.Helper()
-	cp, err := controlplane.New(controlplane.Config{DataDir: t.TempDir(), Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	cp, err := controlplane.New(controlplane.Config{DataDir: t.TempDir(), DevLogin: true, Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
 	if err != nil {
 		t.Fatal(err)
 	}
 	api := httptest.NewServer(cp.Handler())
 	t.Cleanup(func() { api.Close(); cp.Close() })
+	c, out, errOut := cliFor(t, api.URL)
+	if code := c.run([]string{"login", "--dev", "kay@example.com"}); code != 0 {
+		t.Fatalf("login: %s", errOut)
+	}
+	out.Reset()
+	return c, out, errOut
+}
+
+func cliFor(t *testing.T, server string) (*cli, *bytes.Buffer, *bytes.Buffer) {
 	var out, errOut bytes.Buffer
-	return &cli{out: &out, err: &errOut, server: api.URL, http: http.DefaultClient, poll: 50 * time.Millisecond}, &out, &errOut
+	return &cli{out: &out, err: &errOut, server: server, http: http.DefaultClient, poll: 50 * time.Millisecond,
+		credPath: filepath.Join(t.TempDir(), "credentials.json"), loginWait: 5 * time.Second,
+		openBrowser: func(string) error { return nil }}, &out, &errOut
 }
 
 func TestExitCodes(t *testing.T) {
@@ -36,7 +51,7 @@ func TestExitCodes(t *testing.T) {
 		"no args":       {nil, 2},
 		"version":       {[]string{"version"}, 0},
 		"help":          {[]string{"help"}, 0},
-		"share not yet": {[]string{"share"}, 1},
+		"share no args": {[]string{"share"}, 1},
 		"unknown cmd":   {[]string{"launch"}, 2},
 		"logs no app":   {[]string{"logs"}, 1},
 		"missing dir":   {[]string{"deploy", "/no/such/folder"}, 1},
@@ -80,7 +95,7 @@ func TestDeployListLogsDelete(t *testing.T) {
 		t.Fatalf("delete exit %d: %s", code, errOut)
 	}
 	errOut.Reset()
-	if code := c.run([]string{"logs", "my-site"}); code != 1 || !strings.Contains(errOut.String(), "not found") {
+	if code := c.run([]string{"logs", "my-site"}); code != 1 || !strings.Contains(errOut.String(), `no app "my-site"`) {
 		t.Errorf("logs after delete: exit %d %s", code, errOut)
 	}
 }
@@ -98,8 +113,7 @@ func TestDeployFailureShowsLog(t *testing.T) {
 }
 
 func TestUnreachableServer(t *testing.T) {
-	var out, errOut bytes.Buffer
-	c := &cli{out: &out, err: &errOut, server: "http://127.0.0.1:1", http: http.DefaultClient}
+	c, _, errOut := cliFor(t, "http://127.0.0.1:1")
 	if code := c.run([]string{"apps"}); code != 1 || !strings.Contains(errOut.String(), "is havend running?") {
 		t.Fatalf("exit %d: %s", code, errOut.String())
 	}
@@ -115,5 +129,123 @@ func TestNameFromFolder(t *testing.T) {
 		if got := nameFromFolder(in); got != want {
 			t.Errorf("nameFromFolder(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestSharingFromTheCLI(t *testing.T) {
+	kay, out, errOut := newCLI(t)
+	dir := filepath.Join(t.TempDir(), "notes")
+	os.Mkdir(dir, 0o755)
+	os.WriteFile(filepath.Join(dir, "index.html"), []byte("hi"), 0o644)
+	if code := kay.run([]string{"deploy", dir}); code != 0 {
+		t.Fatalf("deploy: %s", errOut)
+	}
+
+	// Sam, signed in on another machine, cannot see it yet.
+	sam, samOut, samErr := cliFor(t, kay.server)
+	sam.run([]string{"login", "--dev", "sam@example.com"})
+	samOut.Reset()
+	sam.run([]string{"apps"})
+	if strings.Contains(samOut.String(), "notes") {
+		t.Fatalf("sam sees an unshared app:\n%s", samOut)
+	}
+
+	out.Reset()
+	if code := kay.run([]string{"share", "notes", "Sam@Example.com"}); code != 0 || !strings.Contains(out.String(), "as viewer") {
+		t.Fatalf("share: %d %s %s", code, out, errOut)
+	}
+	kay.run([]string{"share", "notes", "@example.com", "--role", "viewer"})
+	out.Reset()
+	kay.run([]string{"access", "notes"})
+	for _, want := range []string{"owner    kay@example.com", "viewer   sam@example.com", "anyone @example.com"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("access list lacks %q:\n%s", want, out)
+		}
+	}
+
+	samOut.Reset()
+	sam.run([]string{"apps"})
+	if !strings.Contains(samOut.String(), "notes") {
+		t.Errorf("sam cannot see a shared app:\n%s", samOut)
+	}
+	samErr.Reset()
+	if code := sam.run([]string{"share", "notes", "eve@example.com"}); code != 1 || !strings.Contains(samErr.String(), "share permission") {
+		t.Errorf("viewer re-sharing: %d %s", code, samErr)
+	}
+
+	out.Reset()
+	if code := kay.run([]string{"unshare", "notes", "sam@example.com"}); code != 0 {
+		t.Fatalf("unshare: %s", errOut)
+	}
+	out.Reset()
+	kay.run([]string{"access", "notes"})
+	if strings.Contains(out.String(), "sam@example.com") {
+		t.Errorf("still listed after unshare:\n%s", out)
+	}
+	errOut.Reset()
+	if code := kay.run([]string{"unshare", "notes", "nobody@example.com"}); code != 1 || !strings.Contains(errOut.String(), "no access") {
+		t.Errorf("unsharing someone without access: %d %s", code, errOut)
+	}
+}
+
+func TestSignedOut(t *testing.T) {
+	c, out, errOut := newCLI(t)
+	c.run([]string{"whoami"})
+	if strings.TrimSpace(out.String()) != "kay@example.com" {
+		t.Fatalf("whoami: %q", out)
+	}
+	if code := c.run([]string{"logout"}); code != 0 {
+		t.Fatal(errOut)
+	}
+	errOut.Reset()
+	if code := c.run([]string{"apps"}); code != 1 || !strings.Contains(errOut.String(), "run: haven login") {
+		t.Errorf("after logout: %d %s", code, errOut)
+	}
+	if st, err := os.Stat(c.credPath); err != nil || st.Mode().Perm() != 0o600 {
+		t.Errorf("credentials file: %v %v", st, err)
+	}
+}
+
+func TestEnvTokenOverrides(t *testing.T) {
+	c, _, _ := newCLI(t)
+	tok := c.token()
+	other, out, _ := cliFor(t, c.server)
+	other.envToken = tok
+	other.run([]string{"whoami"})
+	if strings.TrimSpace(out.String()) != "kay@example.com" {
+		t.Fatalf("HAVEN_TOKEN not used: %q", out)
+	}
+}
+
+func TestBrowserLogin(t *testing.T) {
+	// Stand in for the browser and the login page: when the CLI opens the
+	// sign-in URL, redirect to its loopback listener as the router would.
+	c, out, errOut := cliFor(t, "http://unused")
+	var opened string
+	c.openBrowser = func(u string) error {
+		opened = u
+		go func() {
+			parsed, _ := url.Parse(u)
+			q := parsed.Query()
+			back := fmt.Sprintf("http://127.0.0.1:%s/callback?%s", q.Get("port"),
+				url.Values{"token": {"hvn_x"}, "email": {"kay@example.com"}, "state": {"wrong"}}.Encode())
+			if resp, err := http.Get(back); err == nil { // a forged callback first
+				resp.Body.Close()
+			}
+			back = fmt.Sprintf("http://127.0.0.1:%s/callback?%s", q.Get("port"),
+				url.Values{"token": {"hvn_x"}, "email": {"kay@example.com"}, "state": {q.Get("state")}}.Encode())
+			http.Get(back)
+		}()
+		return nil
+	}
+	c.loginURL = "http://login.localhost:8080"
+	if code := c.run([]string{"login"}); code != 0 {
+		t.Fatalf("login: %s", errOut)
+	}
+	if !strings.HasPrefix(opened, "http://login.localhost:8080/cli?") || !strings.Contains(out.String(), "Signed in as kay@example.com") {
+		t.Fatalf("opened %q, out %q", opened, out)
+	}
+	if c.token() != "hvn_x" {
+		t.Fatalf("saved token %q", c.token())
 	}
 }

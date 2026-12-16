@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Kanchi11/haven/internal/authz"
 	"github.com/Kanchi11/haven/internal/detect"
 )
 
@@ -48,10 +49,19 @@ type Release struct {
 	Finished time.Time    `json:"finished,omitzero"`
 }
 
+// Token is a CLI or API token. Only a SHA-256 hash of the token is stored,
+// so a leaked state file does not leak working tokens.
+type Token struct {
+	Email   string    `json:"email"`
+	Created time.Time `json:"created"`
+}
+
 // State is everything the control plane remembers.
 type State struct {
 	Apps     map[string]*App     `json:"apps"`
 	Releases map[string]*Release `json:"releases"`
+	Tuples   []authz.Tuple       `json:"tuples"`
+	Tokens   map[string]*Token   `json:"tokens"` // by SHA-256 hex of the token
 }
 
 // Store reads and changes State. Update runs fn under an exclusive lock and
@@ -73,7 +83,7 @@ type File struct {
 
 // OpenFile loads the state at path, or starts empty if the file does not exist.
 func OpenFile(path string) (*File, error) {
-	f := &File{path: path, state: &State{Apps: map[string]*App{}, Releases: map[string]*Release{}}}
+	f := &File{path: path, state: &State{Apps: map[string]*App{}, Releases: map[string]*Release{}, Tokens: map[string]*Token{}}}
 	raw, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return f, nil
@@ -89,6 +99,9 @@ func OpenFile(path string) (*File, error) {
 	}
 	if f.state.Releases == nil {
 		f.state.Releases = map[string]*Release{}
+	}
+	if f.state.Tokens == nil {
+		f.state.Tokens = map[string]*Token{}
 	}
 	return f, nil
 }

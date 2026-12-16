@@ -17,7 +17,10 @@ import (
 // routes change, so updates arrive within milliseconds without busy polling.
 // If the control plane is down, the router keeps serving the last table it
 // had ("fail static") and retries with backoff; apps stay reachable.
-func Watch(ctx context.Context, controlPlane string, table *Table, log *slog.Logger) {
+//
+// token is the internal token; onChange, if set, runs after every update (the
+// gate uses it to forget cached permission answers).
+func Watch(ctx context.Context, controlPlane, token string, table *Table, log *slog.Logger, onChange func()) {
 	client := &http.Client{Timeout: 40 * time.Second} // longer than the server's 25 s hold
 	var epoch string
 	var version uint64
@@ -25,7 +28,7 @@ func Watch(ctx context.Context, controlPlane string, table *Table, log *slog.Log
 	for ctx.Err() == nil {
 		u := fmt.Sprintf("%s/v1/routes?epoch=%s&after=%d", controlPlane, url.QueryEscape(epoch), version)
 		asked := time.Now()
-		next, err := fetchRoutes(ctx, client, u)
+		next, err := fetchRoutes(ctx, client, u, token)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
@@ -62,6 +65,9 @@ func Watch(ctx context.Context, controlPlane string, table *Table, log *slog.Log
 			log.Warn("some routes were invalid", "err", err)
 		}
 		epoch, version = next.Epoch, next.Version
+		if onChange != nil {
+			onChange()
+		}
 		log.Info("routes updated", "version", version, "routes", table.Len())
 	}
 }
@@ -72,12 +78,13 @@ type routesResponse struct {
 	Routes  map[string]string `json:"routes"`
 }
 
-func fetchRoutes(ctx context.Context, client *http.Client, u string) (routesResponse, error) {
+func fetchRoutes(ctx context.Context, client *http.Client, u, token string) (routesResponse, error) {
 	var out routesResponse
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return out, err
 	}
+	req.Header.Set("Authorization", "Bearer "+token)
 	resp, err := client.Do(req)
 	if err != nil {
 		return out, err

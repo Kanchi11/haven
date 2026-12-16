@@ -26,6 +26,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Kanchi11/haven/internal/auth"
+	"github.com/Kanchi11/haven/internal/authz"
 	"github.com/Kanchi11/haven/internal/detect"
 	"github.com/Kanchi11/haven/internal/runtime"
 	"github.com/Kanchi11/haven/internal/store"
@@ -39,6 +41,7 @@ type Config struct {
 	BuildTimeout time.Duration // per build step
 	StartTimeout time.Duration // for a new instance to answer HTTP
 	KeepReleases int           // release folders kept per app, current included
+	DevLogin     bool          // allow password-less sign-in from this machine (development only)
 	Log          *slog.Logger
 }
 
@@ -76,8 +79,12 @@ type running struct {
 
 // Server is the control plane.
 type Server struct {
-	cfg   Config
-	store store.Store
+	cfg     Config
+	store   store.Store
+	secrets *auth.Secrets
+
+	authz    *authz.Engine
+	tuplesMu sync.Mutex // serialises permission writes and their saving
 
 	mu      sync.Mutex
 	running map[string]*running // by app
@@ -116,9 +123,19 @@ func New(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	secrets, err := auth.LoadOrCreateSecrets(cfg.DataDir)
+	if err != nil {
+		return nil, err
+	}
+	engine := authz.New(authz.HavenSchema)
+	var saved []authz.Tuple
+	st.View(func(s *store.State) { saved = s.Tuples })
+	if _, err := engine.Write(saved, nil); err != nil {
+		return nil, fmt.Errorf("saved permissions do not fit the schema: %w", err)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Server{
-		cfg: cfg, store: st,
+		cfg: cfg, store: st, secrets: secrets, authz: engine,
 		running: map[string]*running{}, locks: map[string]*sync.Mutex{},
 		routesChanged: make(chan struct{}),
 		epoch:         newEpoch(),
@@ -437,6 +454,15 @@ func (s *Server) DeleteApp(app string) error {
 	if r != nil {
 		s.stopInstance(r)
 	}
+	var remove []authz.Tuple
+	for _, t := range s.authz.Tuples() {
+		if t.Object == appObject(app) {
+			remove = append(remove, t)
+		}
+	}
+	if err := s.writeTuples(nil, remove); err != nil {
+		return err
+	}
 	return os.RemoveAll(s.appDir(app))
 }
 
@@ -638,12 +664,14 @@ type ReleaseBrief struct {
 	Error  string `json:"error,omitempty"`
 }
 
-// Apps lists every app.
-func (s *Server) Apps() []AppInfo {
-	var out []AppInfo
+// Apps lists the apps email can view.
+func (s *Server) Apps(email string) []AppInfo {
+	out := []AppInfo{} // [] not null in JSON
 	s.store.View(func(st *store.State) {
 		for name, a := range st.Apps {
-			out = append(out, s.info(st, name, a, false))
+			if s.Can(email, name, "view") {
+				out = append(out, s.info(st, name, a, false))
+			}
 		}
 	})
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })

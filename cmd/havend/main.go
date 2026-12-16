@@ -1,5 +1,6 @@
 // Command havend runs Haven's control plane on one machine: the API the CLI
-// talks to, the builder, and the reconciler that keeps apps running.
+// talks to, the builder, the reconciler that keeps apps running, and the
+// permission store. Every API call needs a token (haven login).
 //
 //	havend --data ~/.haven --listen 127.0.0.1:8090
 //
@@ -29,10 +30,14 @@ func main() {
 	data := flag.String("data", filepath.Join(home, ".haven"), "folder for state and app files")
 	domain := flag.String("domain", "localhost", "apps are served at <app>.<domain>")
 	publicPort := flag.Int("public-port", 8080, "the router's port, used in app URLs")
+	devLogin := flag.Bool("dev-login", false, "allow password-less sign-in from this machine (haven login --dev EMAIL)")
 	flag.Parse()
 
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
-	if err := run(*listen, controlplane.Config{DataDir: *data, Domain: *domain, PublicPort: *publicPort, Log: log}); err != nil {
+	if *devLogin {
+		log.Warn("dev login is on: anyone on this machine can sign in as anyone")
+	}
+	if err := run(*listen, controlplane.Config{DataDir: *data, Domain: *domain, PublicPort: *publicPort, DevLogin: *devLogin, Log: log}); err != nil {
 		log.Error("havend stopped", "err", err)
 		os.Exit(1)
 	}

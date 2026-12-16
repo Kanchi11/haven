@@ -374,7 +374,7 @@ type Grant struct {
 // Access lists who was granted what directly on obj (groups are not
 // expanded), for "who can see this app?".
 func (e *Engine) Access(obj Object) []Grant {
-	var out []Grant
+	out := []Grant{} // [] not null in JSON
 	for _, t := range e.Tuples() {
 		if t.Object == obj {
 			out = append(out, Grant{Relation: t.Relation, Subject: t.Subject.String()})

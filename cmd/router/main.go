@@ -13,14 +13,18 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/Kanchi11/haven/internal/auth"
 	"github.com/Kanchi11/haven/internal/router"
 	"github.com/Kanchi11/haven/internal/version"
 )
@@ -34,18 +38,40 @@ func main() {
 	listen := flag.String("listen", ":8080", "address for app traffic")
 	admin := flag.String("admin", ":8081", "address for health checks")
 	controlPlane := flag.String("control-plane", "", "control plane URL to take routes from, e.g. http://127.0.0.1:8090")
+	home, _ := os.UserHomeDir()
+	data := flag.String("data", filepath.Join(home, ".haven"), "the control plane's data folder (for its shared secrets)")
+	domain := flag.String("domain", "localhost", "apps are served at <app>.<domain>; sign-in at login.<domain>")
+	publicPort := flag.Int("public-port", 0, "port in public URLs (default: the --listen port)")
+	https := flag.Bool("https", false, "public URLs use https (TLS terminated in front of the router)")
+	devLogin := flag.Bool("dev-login", false, "allow password-less sign-in (your own machine only)")
+	issuer := flag.String("oidc-issuer", "", "OpenID Connect provider, e.g. https://accounts.google.com")
+	clientID := flag.String("oidc-client-id", "", "OAuth client ID from the provider")
 	var routes routeFlags
-	flag.Var(&routes, "route", "host=backend URL; repeatable (ignored with --control-plane)")
+	flag.Var(&routes, "route", "host=backend URL; repeatable (testing without a control plane; no login wall)")
 	flag.Parse()
 
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
-	if err := run(*listen, *admin, *controlPlane, routes, log); err != nil {
+	opts := options{listen: *listen, admin: *admin, controlPlane: *controlPlane, routes: routes, data: *data,
+		domain: *domain, publicPort: *publicPort, https: *https, devLogin: *devLogin,
+		issuer: *issuer, clientID: *clientID, clientSecret: os.Getenv("HAVEN_OIDC_CLIENT_SECRET")}
+	if err := run(opts, log); err != nil {
 		log.Error("router stopped", "err", err)
 		os.Exit(1)
 	}
 }
 
-func run(listen, admin, controlPlane string, routes []string, log *slog.Logger) error {
+type options struct {
+	listen, admin, controlPlane string
+	routes                      []string
+	data, domain                string
+	publicPort                  int
+	https, devLogin             bool
+	issuer, clientID            string
+	clientSecret                string // from HAVEN_OIDC_CLIENT_SECRET, never a flag (flags show in ps)
+}
+
+func run(o options, log *slog.Logger) error {
+	listen, admin, controlPlane, routes := o.listen, o.admin, o.controlPlane, o.routes
 	table := router.NewTable()
 	for _, r := range routes {
 		host, backend, ok := strings.Cut(r, "=")
@@ -61,9 +87,50 @@ func run(listen, admin, controlPlane string, routes []string, log *slog.Logger) 
 		}
 	}
 
+	var handler http.Handler = router.NewHandler(table, log)
+	var gate *router.Gate
+	var internalToken string
+	if controlPlane != "" {
+		secrets, err := auth.WaitForSecrets(o.data, 15*time.Second)
+		if err != nil {
+			return fmt.Errorf("reading the control plane's secrets in %s (is havend running with the same --data?): %w", o.data, err)
+		}
+		internalToken = secrets.InternalToken
+		scheme := "http"
+		if o.https {
+			scheme = "https"
+		}
+		port := o.publicPort
+		if port == 0 {
+			_, p, _ := net.SplitHostPort(listen)
+			port, _ = strconv.Atoi(p)
+		}
+		gate = &router.Gate{Key: secrets.SessionKey, Domain: o.domain, Port: port, Scheme: scheme, DevLogin: o.devLogin, Log: log,
+			Access: &router.ControlPlane{URL: strings.TrimRight(controlPlane, "/"), Token: secrets.InternalToken}}
+		if o.issuer != "" {
+			redirect := fmt.Sprintf("%s://login.%s:%d/oidc/callback", scheme, o.domain, port)
+			if (scheme == "http" && port == 80) || (scheme == "https" && port == 443) {
+				redirect = fmt.Sprintf("%s://login.%s/oidc/callback", scheme, o.domain)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			gate.OIDC, err = auth.Discover(ctx, o.issuer, o.clientID, o.clientSecret, redirect)
+			cancel()
+			if err != nil {
+				return err
+			}
+			log.Info("sign-in provider ready", "issuer", o.issuer, "redirect_uri", redirect)
+		}
+		if gate.OIDC == nil && !o.devLogin {
+			log.Warn("no sign-in method: start with --oidc-issuer, or --dev-login on your own machine")
+		}
+		if o.devLogin {
+			log.Warn("dev login is on: anyone who can reach the router can sign in as anyone")
+		}
+		handler = gate.Wrap(handler)
+	}
 	appSrv := &http.Server{
 		Addr:              listen,
-		Handler:           router.NewHandler(table, log),
+		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second, // limits slow-header (Slowloris) attacks
 	}
 	mux := http.NewServeMux()
@@ -87,7 +154,7 @@ func run(listen, admin, controlPlane string, routes []string, log *slog.Logger) 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if controlPlane != "" {
-		go router.Watch(ctx, strings.TrimRight(controlPlane, "/"), table, log)
+		go router.Watch(ctx, strings.TrimRight(controlPlane, "/"), internalToken, table, log, gate.ForgetAccess)
 	}
 	select {
 	case err := <-errc:

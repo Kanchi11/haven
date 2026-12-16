@@ -33,6 +33,7 @@ func newServer(t *testing.T, dataDir string) (*Server, *httptest.Server) {
 	}
 	api := httptest.NewServer(s.Handler())
 	t.Cleanup(func() { api.Close(); s.Close() })
+	apiToken = tokenFor(t, s, owner)
 	return s, api
 }
 
@@ -52,9 +53,47 @@ func pack(t *testing.T, files map[string]string) *bytes.Buffer {
 	return &buf
 }
 
+func tokenFor(t *testing.T, s *Server, email string) string {
+	t.Helper()
+	tok, err := s.MintToken(email)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tok
+}
+
+const owner = "kay@example.com"
+
+// call makes an API request as the holder of tok ("" for none).
+func call(t *testing.T, api *httptest.Server, tok, method, path string, body io.Reader) (int, map[string]any) {
+	t.Helper()
+	req, _ := http.NewRequest(method, api.URL+path, body)
+	if tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var out map[string]any
+	json.NewDecoder(resp.Body).Decode(&out)
+	return resp.StatusCode, out
+}
+
 func upload(t *testing.T, api *httptest.Server, app string, body io.Reader) (int, map[string]any) {
 	t.Helper()
-	resp, err := http.Post(api.URL+"/v1/apps/"+app+"/releases", "application/gzip", body)
+	return uploadAs(t, api, apiToken, app, body)
+}
+
+// apiToken is the owner's token for the server under test; newServer sets it.
+var apiToken string
+
+func uploadAs(t *testing.T, api *httptest.Server, tok, app string, body io.Reader) (int, map[string]any) {
+	t.Helper()
+	req, _ := http.NewRequest(http.MethodPost, api.URL+"/v1/apps/"+app+"/releases", body)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -254,6 +293,7 @@ func TestRestartRecoversApps(t *testing.T) {
 		t.Fatal(err)
 	}
 	api1 := httptest.NewServer(s1.Handler())
+	apiToken = tokenFor(t, s1, owner)
 	deploy(t, s1, api1, "keep", map[string]string{"index.html": "still here"})
 	api1.Close()
 	s1.Close()
@@ -285,7 +325,7 @@ func TestUploadRejected(t *testing.T) {
 	if code != http.StatusBadRequest || !strings.Contains(fmt.Sprint(out["error"]), "unsafe") {
 		t.Errorf("traversal: %d %v", code, out)
 	}
-	if len(s.Apps()) != 0 {
+	if len(s.Apps(owner)) != 0 {
 		t.Error("rejected upload created an app")
 	}
 }
@@ -304,8 +344,16 @@ func TestWaitRoutesLongPoll(t *testing.T) {
 	}
 	done := make(chan map[string]string)
 	go func() {
-		r, _ := s.WaitRoutes(context.Background(), s.Epoch(), v)
-		done <- r
+		// Like the router: keep long-polling from the last version seen.
+		after := v
+		for {
+			r, got := s.WaitRoutes(context.Background(), s.Epoch(), after)
+			if _, ok := r[s.Host("watched")]; ok {
+				done <- r
+				return
+			}
+			after = got
+		}
 	}()
 	deploy(t, s, api, "watched", map[string]string{"index.html": "x"})
 	select {
@@ -321,17 +369,14 @@ func TestWaitRoutesLongPoll(t *testing.T) {
 func TestDeleteApp(t *testing.T) {
 	s, api := newServer(t, t.TempDir())
 	deploy(t, s, api, "gone", map[string]string{"index.html": "x"})
-	req, _ := http.NewRequest(http.MethodDelete, api.URL+"/v1/apps/gone", nil)
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil || resp.StatusCode != http.StatusNoContent {
-		t.Fatalf("delete: %v %v", resp.StatusCode, err)
+	if code, _ := call(t, api, apiToken, http.MethodDelete, "/v1/apps/gone", nil); code != http.StatusNoContent {
+		t.Fatalf("delete: %d", code)
 	}
 	if r, _ := s.Routes(); len(r) != 0 {
 		t.Errorf("routes left: %v", r)
 	}
-	resp, _ = http.Get(api.URL + "/v1/apps/gone")
-	if resp.StatusCode != http.StatusNotFound {
-		t.Errorf("get after delete: %d", resp.StatusCode)
+	if code, _ := call(t, api, apiToken, http.MethodGet, "/v1/apps/gone", nil); code != http.StatusNotFound {
+		t.Errorf("get after delete: %d", code)
 	}
 	if _, err := os.Stat(s.appDir("gone")); err == nil {
 		t.Error("files left on disk")

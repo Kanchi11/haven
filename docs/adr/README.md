@@ -7,5 +7,6 @@ Each significant decision gets a short record: the context, the options consider
 | [0001](0001-go-for-the-platform.md) | Go for the platform components | accepted |
 | [0002](0002-desired-state-and-reconciliation.md) | Desired state, a reconciler, and processes for M1 | accepted |
 | [0003](0003-routes-by-long-poll-watch.md) | The router watches routes with a long poll | accepted |
+| [0004](0004-login-at-the-edge-and-zanzibar-permissions.md) | Login at the edge, and Zanzibar-style permissions | accepted |
 
 Template: copy `0001`, keep the headings (Context, Options, Decision, Consequences).

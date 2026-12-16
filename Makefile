@@ -23,12 +23,14 @@ build:
 run-router: build
 	./bin/router --route notes.localhost=http://127.0.0.1:9001
 
-# Run the whole platform locally: control plane and router. Ctrl-C stops both
-# (and every app). Then, in another terminal: ./bin/haven deploy path/to/app
+# Run the whole platform locally with password-less dev sign-in. Ctrl-C stops
+# everything (and every app). Then, in another terminal:
+#   ./bin/haven login --dev you@example.com
+#   ./bin/haven deploy examples/notes
 dev: build
 	@trap 'kill 0' INT TERM; \
-	./bin/havend & \
-	./bin/router --control-plane http://127.0.0.1:8090 & \
+	./bin/havend --dev-login & \
+	./bin/router --control-plane http://127.0.0.1:8090 --dev-login & \
 	wait
 
 up:

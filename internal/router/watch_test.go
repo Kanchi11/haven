@@ -25,6 +25,10 @@ type fakeControlPlane struct {
 func (f *fakeControlPlane) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if r.Header.Get("Authorization") != "Bearer tok" {
+		http.Error(w, "no", http.StatusUnauthorized)
+		return
+	}
 	if f.down {
 		http.Error(w, "down", http.StatusServiceUnavailable)
 		return
@@ -59,9 +63,13 @@ func TestWatchFollowsControlPlane(t *testing.T) {
 	table := NewTable()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go Watch(ctx, srv.URL, table, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	var changes sync.WaitGroup
+	changes.Add(1)
+	var once sync.Once
+	go Watch(ctx, srv.URL, "tok", table, slog.New(slog.NewTextHandler(io.Discard, nil)), func() { once.Do(changes.Done) })
 
 	waitFor(t, "first table", func() bool { _, err := table.Lookup("a.localhost"); return err == nil })
+	changes.Wait() // onChange ran
 
 	cp.set("e1", 2, map[string]string{"b.localhost": "http://127.0.0.1:9002"}, false)
 	waitFor(t, "update replaces the table", func() bool {

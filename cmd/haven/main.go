@@ -27,22 +27,38 @@ import (
 const usage = `haven deploys small apps and shares them with your team.
 
 Usage:
+  haven login [--dev EMAIL]             sign in (opens your browser)
+  haven logout                          sign out of this machine
+  haven whoami                          who you are signed in as
   haven deploy [folder] [--name NAME]   deploy an app (default: this folder)
-  haven apps                            list your apps
+  haven apps                            list the apps you can see
+  haven share APP WHO [--role ROLE]     give access; ROLE is viewer (default), editor or owner
+  haven unshare APP WHO                 take access away
+  haven access APP                      who has access
   haven logs APP                        show an app's recent output
   haven delete APP                      stop an app and delete it
   haven version                         print the version
 
+WHO is an email (sam@example.com), a whole domain (@example.com),
+anyone (every signed-in person), or a group (group:eng#member).
+
 Environment:
-  HAVEN_SERVER   control plane address (default http://127.0.0.1:8090)
+  HAVEN_SERVER     control plane address (default http://127.0.0.1:8090)
+  HAVEN_LOGIN_URL  sign-in page (default http://login.localhost:8080)
+  HAVEN_TOKEN      use this API token instead of the saved one (for CI and agents)
 `
 
 // cli holds what a command needs, so tests can swap the output and server.
 type cli struct {
-	out, err io.Writer
-	server   string
-	http     *http.Client
-	poll     time.Duration
+	out, err    io.Writer
+	server      string
+	loginURL    string
+	credPath    string // saved tokens, one per server
+	envToken    string // HAVEN_TOKEN
+	http        *http.Client
+	poll        time.Duration
+	openBrowser func(url string) error
+	loginWait   time.Duration
 }
 
 func main() {
@@ -50,8 +66,15 @@ func main() {
 	if server == "" {
 		server = "http://127.0.0.1:8090"
 	}
+	loginURL := os.Getenv("HAVEN_LOGIN_URL")
+	if loginURL == "" {
+		loginURL = "http://login.localhost:8080"
+	}
+	cfg, _ := os.UserConfigDir()
 	c := &cli{out: os.Stdout, err: os.Stderr, server: strings.TrimRight(server, "/"),
-		http: &http.Client{Timeout: 5 * time.Minute}, poll: 500 * time.Millisecond}
+		loginURL: strings.TrimRight(loginURL, "/"), credPath: filepath.Join(cfg, "haven", "credentials.json"),
+		envToken: os.Getenv("HAVEN_TOKEN"), http: &http.Client{Timeout: 5 * time.Minute},
+		poll: 500 * time.Millisecond, openBrowser: openBrowser, loginWait: 5 * time.Minute}
 	os.Exit(c.run(os.Args[1:]))
 }
 
@@ -68,6 +91,18 @@ func (c *cli) run(args []string) int {
 	case "help", "-h", "--help":
 		fmt.Fprint(c.out, usage)
 		return 0
+	case "login":
+		err = c.login(args[1:])
+	case "logout":
+		err = c.logout()
+	case "whoami":
+		err = c.whoami()
+	case "share":
+		err = c.share(args[1:])
+	case "unshare":
+		err = c.unshare(args[1:])
+	case "access":
+		err = c.access(args[1:])
 	case "deploy":
 		err = c.deploy(args[1:])
 	case "apps":
@@ -76,8 +111,6 @@ func (c *cli) run(args []string) int {
 		err = c.logs(args[1:])
 	case "delete":
 		err = c.delete(args[1:])
-	case "share":
-		err = errors.New("haven share arrives in M2 (login and sharing)")
 	default:
 		fmt.Fprintf(c.err, "unknown command %q\n\n%s", args[0], usage)
 		return 2
@@ -138,7 +171,7 @@ func (c *cli) deploy(args []string) error {
 		URL     string        `json:"url"`
 		Error   string        `json:"error"`
 	}
-	resp, err := c.http.Post(c.server+"/v1/apps/"+*name+"/releases", "application/gzip", &buf)
+	resp, err := c.request(http.MethodPost, "/v1/apps/"+*name+"/releases", "application/gzip", &buf)
 	if err != nil {
 		return c.unreachable(err)
 	}
@@ -151,10 +184,10 @@ func (c *cli) deploy(args []string) error {
 // follow prints the build log as it grows until the release is live or failed.
 func (c *cli) follow(app, id, url string) error {
 	var offset int64
-	base := c.server + "/v1/apps/" + app + "/releases/" + id
+	base := "/v1/apps/" + app + "/releases/" + id
 	for {
 		var rel store.Release
-		resp, err := c.http.Get(base)
+		resp, err := c.request(http.MethodGet, base, "", nil)
 		if err != nil {
 			return c.unreachable(err)
 		}
@@ -176,8 +209,8 @@ func (c *cli) follow(app, id, url string) error {
 	}
 }
 
-func (c *cli) printLog(u string, offset int64) (int64, error) {
-	resp, err := c.http.Get(fmt.Sprintf("%s?offset=%d", u, offset))
+func (c *cli) printLog(path string, offset int64) (int64, error) {
+	resp, err := c.request(http.MethodGet, fmt.Sprintf("%s?offset=%d", path, offset), "", nil)
 	if err != nil {
 		return offset, c.unreachable(err)
 	}
@@ -213,7 +246,7 @@ func (c *cli) apps() error {
 	var out struct {
 		Apps []controlplane.AppInfo `json:"apps"`
 	}
-	resp, err := c.http.Get(c.server + "/v1/apps")
+	resp, err := c.request(http.MethodGet, "/v1/apps", "", nil)
 	if err != nil {
 		return c.unreachable(err)
 	}
@@ -239,7 +272,7 @@ func (c *cli) logs(args []string) error {
 	if len(args) != 1 {
 		return errors.New("usage: haven logs APP")
 	}
-	resp, err := c.http.Get(c.server + "/v1/apps/" + args[0] + "/logs")
+	resp, err := c.request(http.MethodGet, "/v1/apps/"+args[0]+"/logs", "", nil)
 	if err != nil {
 		return c.unreachable(err)
 	}
@@ -255,8 +288,7 @@ func (c *cli) delete(args []string) error {
 	if len(args) != 1 {
 		return errors.New("usage: haven delete APP")
 	}
-	req, _ := http.NewRequest(http.MethodDelete, c.server+"/v1/apps/"+args[0], nil)
-	resp, err := c.http.Do(req)
+	resp, err := c.request(http.MethodDelete, "/v1/apps/"+args[0], "", nil)
 	if err != nil {
 		return c.unreachable(err)
 	}
@@ -269,6 +301,21 @@ func (c *cli) delete(args []string) error {
 }
 
 // ---- helpers
+
+// request calls the control plane with the saved token.
+func (c *cli) request(method, path, contentType string, body io.Reader) (*http.Response, error) {
+	req, err := http.NewRequest(method, c.server+path, body)
+	if err != nil {
+		return nil, err
+	}
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	if tok := c.token(); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+	return c.http.Do(req)
+}
 
 func (c *cli) unreachable(err error) error {
 	return fmt.Errorf("cannot reach the Haven control plane at %s (is havend running?): %w", c.server, err)
@@ -287,6 +334,9 @@ func apiError(resp *http.Response) error {
 		Error string `json:"error"`
 	}
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if resp.StatusCode == http.StatusUnauthorized {
+		return errors.New("not signed in (or your sign-in expired); run: haven login")
+	}
 	if json.Unmarshal(body, &e) == nil && e.Error != "" {
 		return errors.New(e.Error)
 	}
