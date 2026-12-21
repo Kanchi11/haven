@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -38,14 +39,18 @@ import (
 
 // Config configures a Server.
 type Config struct {
-	DataDir      string        // state.json and every release's files
-	Store        store.Store   // where state lives; nil: state.json in DataDir
-	Domain       string        // apps are served at <app>.<Domain>
-	PublicPort   int           // the router's port, for URLs shown to users
-	BuildTimeout time.Duration // per build step
-	StartTimeout time.Duration // for a new instance to answer HTTP
-	KeepReleases int           // release folders kept per app, current included
-	DevLogin     bool          // allow password-less sign-in from this machine (development only)
+	DataDir string      // state.json and every release's files
+	Store   store.Store // where state lives; nil: state.json in DataDir
+	Blobs   Blobs       // shared artifact storage (Postgres); nil: local disk only
+	// Autoscaling: the request rate is measured over RateWindow; copies are
+	// removed only when no decision in the last StabilizeFor wanted them.
+	RateWindow, StabilizeFor, AutoscaleEvery time.Duration
+	Domain                                   string        // apps are served at <app>.<Domain>
+	PublicPort                               int           // the router's port, for URLs shown to users
+	BuildTimeout                             time.Duration // per build step
+	StartTimeout                             time.Duration // for a new instance to answer HTTP
+	KeepReleases                             int           // release folders kept per app, current included
+	DevLogin                                 bool          // allow password-less sign-in from this machine (development only)
 	// LeaseTTL: a node that has not sent a heartbeat for this long is gone.
 	LeaseTTL time.Duration
 	// SyncGrace: after starting, wait this long to hear from nodes before
@@ -79,6 +84,15 @@ func (c *Config) defaults() {
 	}
 	if c.SyncGrace == 0 {
 		c.SyncGrace = 3 * time.Second
+	}
+	if c.RateWindow == 0 {
+		c.RateWindow = 30 * time.Second
+	}
+	if c.StabilizeFor == 0 {
+		c.StabilizeFor = time.Minute
+	}
+	if c.AutoscaleEvery == 0 {
+		c.AutoscaleEvery = 5 * time.Second
 	}
 	if c.SleepAfter == 0 {
 		c.SleepAfter = 15 * time.Minute
@@ -115,8 +129,10 @@ type Server struct {
 	syncedAt      time.Time
 	kickCh        chan struct{}
 	started       time.Time
-	lastActive    map[string]time.Time // app -> last request the routers reported
-	wakeStarted   map[string]time.Time // app -> when it was woken, until a copy answers
+	lastActive    map[string]time.Time  // app -> last request the routers reported
+	traffic       map[string][]sample   // app -> request counts reported in the last minute or so
+	decisions     map[string][]decision // app -> autoscaling decisions in the stabilisation window
+	wakeStarted   map[string]time.Time  // app -> when it was woken, until a copy answers
 
 	routesMu      sync.Mutex
 	epoch         string // random per start; versions restart at 0 with it
@@ -188,7 +204,7 @@ func New(cfg Config) (*Server, error) {
 		locks: map[string]*sync.Mutex{}, nodes: map[string]*node{}, placements: map[string]*placement{},
 		unschedulable: map[string]string{}, assignChanged: make(chan struct{}), stateChanged: make(chan struct{}),
 		syncedAt: time.Now().Add(cfg.SyncGrace), kickCh: make(chan struct{}, 1),
-		started: time.Now(), lastActive: map[string]time.Time{}, wakeStarted: map[string]time.Time{},
+		started: time.Now(), lastActive: map[string]time.Time{}, traffic: map[string][]sample{}, decisions: map[string][]decision{}, wakeStarted: map[string]time.Time{},
 		routesChanged: make(chan struct{}),
 		epoch:         newEpoch(),
 		ctx:           ctx, cancel: cancel,
@@ -196,8 +212,9 @@ func New(cfg Config) (*Server, error) {
 	if err := s.migrateArtifacts(); err != nil {
 		return nil, err
 	}
-	s.wg.Add(1)
+	s.wg.Add(2)
 	go s.scheduleLoop()
+	go s.autoscaleLoop()
 	return s, nil
 }
 
@@ -450,7 +467,59 @@ func (s *Server) packArtifact(src string) (string, error) {
 		return "", err
 	}
 	sha := hex.EncodeToString(h.Sum(nil))
-	return sha, os.Rename(tmp.Name(), s.artifactPath(sha))
+	if err := os.Rename(tmp.Name(), s.artifactPath(sha)); err != nil {
+		return "", err
+	}
+	return sha, s.shareArtifact(sha)
+}
+
+// Blobs keeps artifacts where every control plane can read them.
+type Blobs interface {
+	PutArtifact(ctx context.Context, sha string, data []byte) error
+	GetArtifact(ctx context.Context, sha string) ([]byte, error)
+}
+
+// shareArtifact copies a local artifact to shared storage, so a control
+// plane that takes over on another machine can serve it.
+func (s *Server) shareArtifact(sha string) error {
+	if s.cfg.Blobs == nil {
+		return nil
+	}
+	data, err := os.ReadFile(s.artifactPath(sha))
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	return s.cfg.Blobs.PutArtifact(ctx, sha, data)
+}
+
+// fetchArtifact brings an artifact from shared storage to local disk,
+// checking that its bytes match its name.
+func (s *Server) fetchArtifact(ctx context.Context, sha string) error {
+	if s.cfg.Blobs == nil {
+		return os.ErrNotExist
+	}
+	data, err := s.cfg.Blobs.GetArtifact(ctx, sha)
+	if err != nil {
+		return err
+	}
+	if sum := sha256.Sum256(data); hex.EncodeToString(sum[:]) != sha {
+		return fmt.Errorf("artifact %s from shared storage does not match its name", sha)
+	}
+	tmp, err := os.CreateTemp(filepath.Join(s.cfg.DataDir, "artifacts"), ".pack-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), s.artifactPath(sha))
 }
 
 // Restart rolls every copy of app over to a new configuration generation
@@ -600,19 +669,21 @@ func (s *Server) publishRoutes() {
 
 // AppInfo is an app as the API shows it.
 type AppInfo struct {
-	Name          string         `json:"name"`
-	URL           string         `json:"url"`
-	Current       string         `json:"current,omitempty"`
-	Pending       string         `json:"pending,omitempty"`
-	Running       bool           `json:"running"`  // at least one copy answers
-	Restarts      int            `json:"restarts"` // crashes of the copy that crashed most
-	Replicas      int            `json:"replicas"`
-	Unschedulable string         `json:"unschedulable,omitempty"`
-	Asleep        bool           `json:"asleep"`
-	SleepAfter    string         `json:"sleep_after"` // "15m0s", or "never"
-	LastActive    time.Time      `json:"last_active,omitzero"`
-	Instances     []InstanceInfo `json:"instances,omitempty"`
-	Releases      []ReleaseBrief `json:"releases,omitempty"`
+	Name          string           `json:"name"`
+	URL           string           `json:"url"`
+	Current       string           `json:"current,omitempty"`
+	Pending       string           `json:"pending,omitempty"`
+	Running       bool             `json:"running"`  // at least one copy answers
+	Restarts      int              `json:"restarts"` // crashes of the copy that crashed most
+	Replicas      int              `json:"replicas"`
+	Unschedulable string           `json:"unschedulable,omitempty"`
+	Asleep        bool             `json:"asleep"`
+	SleepAfter    string           `json:"sleep_after"` // "15m0s", or "never"
+	LastActive    time.Time        `json:"last_active,omitzero"`
+	Autoscale     *store.Autoscale `json:"autoscale,omitempty"`
+	RequestRate   float64          `json:"request_rate"` // requests per second, over the rate window
+	Instances     []InstanceInfo   `json:"instances,omitempty"`
+	Releases      []ReleaseBrief   `json:"releases,omitempty"`
 }
 
 // InstanceInfo is one copy of an app.
@@ -662,8 +733,10 @@ func (s *Server) info(st *store.State, name string, a *store.App, withReleases b
 	info := AppInfo{Name: name, URL: s.URL(name), Current: a.Current, Pending: a.Pending, Replicas: a.Copies(),
 		Instances: []InstanceInfo{}}
 	info.Asleep, info.SleepAfter = a.Asleep, sleepLabel(s.sleepAfter(a))
+	info.RequestRate = math.Round(s.requestRate(name, time.Now())*10) / 10
 	s.mu.Lock()
 	info.LastActive = s.lastActive[name]
+	info.Autoscale = a.Autoscale
 	info.Unschedulable = s.unschedulable[name]
 	for _, p := range s.placements {
 		if p.app != name {

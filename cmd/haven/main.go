@@ -9,6 +9,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/Kanchi11/haven/internal/endpoints"
 	"io"
 	"net/http"
 	"os"
@@ -45,6 +46,8 @@ Usage:
   haven nodes                           the machines running apps
   haven sleep APP [--after 30m|never]   sleep now, or set how long idle before sleeping
   haven wake APP                        wake a sleeping app
+  haven autoscale APP --min 1 --max 5 --target 50 | --off
+                                        copies follow traffic (target: requests/s per copy)
   haven delete APP                      stop an app and delete it
   haven version                         print the version
 
@@ -68,6 +71,7 @@ type cli struct {
 	poll        time.Duration
 	openBrowser func(url string) error
 	loginWait   time.Duration
+	cps         *endpoints.List // parsed from server
 }
 
 func main() {
@@ -132,6 +136,8 @@ func (c *cli) run(args []string) int {
 		err = c.sleep(args[1:])
 	case "wake":
 		err = c.wake(args[1:])
+	case "autoscale":
+		err = c.autoscale(args[1:])
 	default:
 		fmt.Fprintf(c.err, "unknown command %q\n\n%s", args[0], usage)
 		return 2
@@ -310,20 +316,53 @@ func (c *cli) delete(args []string) error {
 
 // ---- helpers
 
-// request calls the control plane with the saved token.
-func (c *cli) request(method, path, contentType string, body io.Reader) (*http.Response, error) {
-	req, err := http.NewRequest(method, c.server+path, body)
-	if err != nil {
-		return nil, err
+// base is the control plane to use. HAVEN_SERVER may list several,
+// comma-separated, when they share Postgres: only the leader answers.
+func (c *cli) base() string {
+	if c.cps == nil {
+		c.cps, _ = endpoints.Parse(c.server)
+		if c.cps == nil {
+			return c.server
+		}
 	}
-	if contentType != "" {
-		req.Header.Set("Content-Type", contentType)
-	}
-	if tok := c.token(); tok != "" {
-		req.Header.Set("Authorization", "Bearer "+tok)
-	}
-	return c.http.Do(req)
+	return c.cps.Base()
 }
+
+// request calls the control plane with the saved token. If an address does
+// not take the connection, the next one is tried, but only when the body
+// can be sent again: one that was never sent, or none.
+func (c *cli) request(method, path, contentType string, body io.Reader) (*http.Response, error) {
+	attempts := 1
+	if c.base(); c.cps != nil && (body == nil || isSeeker(body)) {
+		attempts = c.cps.Len()
+	}
+	var lastErr error
+	for i := 0; i < attempts; i++ {
+		if s, ok := body.(io.Seeker); ok && i > 0 {
+			s.Seek(0, io.SeekStart)
+		}
+		base := c.base()
+		req, err := http.NewRequest(method, base+path, body)
+		if err != nil {
+			return nil, err
+		}
+		if contentType != "" {
+			req.Header.Set("Content-Type", contentType)
+		}
+		if tok := c.token(); tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+		resp, err := c.http.Do(req)
+		if err == nil || !endpoints.Unreachable(err) || c.cps == nil {
+			return resp, err
+		}
+		c.cps.Failed(base)
+		lastErr = err
+	}
+	return nil, lastErr
+}
+
+func isSeeker(r io.Reader) bool { _, ok := r.(io.Seeker); return ok }
 
 func (c *cli) unreachable(err error) error {
 	return fmt.Errorf("cannot reach the Haven control plane at %s (is havend running?): %w", c.server, err)

@@ -89,7 +89,7 @@ func runLeader(listen, dsn string, ttl time.Duration, cfg controlplane.Config) e
 	holdCtx, release := context.WithCancel(context.Background())
 	defer release()
 	lost := el.Hold(holdCtx, term)
-	cfg.Store = pg
+	cfg.Store, cfg.Blobs = pg, pg
 	err = run(listen, cfg, lost)
 	release()
 	rctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)

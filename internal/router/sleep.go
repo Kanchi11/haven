@@ -15,28 +15,37 @@ import (
 // put idle apps to sleep. Only the router sees traffic, so only it can say.
 type Activity struct {
 	mu   sync.Mutex
-	seen map[string]struct{}
+	seen map[string]int // host -> requests since the last drain
 }
 
 // NewActivity returns an empty record.
-func NewActivity() *Activity { return &Activity{seen: map[string]struct{}{}} }
+func NewActivity() *Activity { return &Activity{seen: map[string]int{}} }
 
 // Touch notes a request to host.
-func (a *Activity) Touch(host string) {
+func (a *Activity) Touch(host string) { a.add(host, 1) }
+
+func (a *Activity) add(host string, n int) {
 	a.mu.Lock()
-	a.seen[host] = struct{}{}
+	a.seen[host] += n
 	a.mu.Unlock()
 }
 
-// Drain returns the hosts seen since the last Drain.
+// Drain returns the hosts seen since the last drain.
 func (a *Activity) Drain() []string {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	out := make([]string, 0, len(a.seen))
-	for h := range a.seen {
+	counts := a.DrainCounts()
+	out := make([]string, 0, len(counts))
+	for h := range counts {
 		out = append(out, h)
 	}
-	a.seen = map[string]struct{}{}
+	return out
+}
+
+// DrainCounts returns each host's request count since the last drain.
+func (a *Activity) DrainCounts() map[string]int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	out := a.seen
+	a.seen = map[string]int{}
 	return out
 }
 
@@ -51,15 +60,15 @@ func ReportActivity(ctx context.Context, cp *ControlPlane, a *Activity, every ti
 			return
 		case <-t.C:
 		}
-		hosts := a.Drain()
-		if len(hosts) == 0 {
+		counts := a.DrainCounts()
+		if len(counts) == 0 {
 			continue
 		}
 		cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		if err := cp.ReportActivity(cctx, hosts); err != nil {
+		if err := cp.ReportCounts(cctx, counts); err != nil {
 			log.Warn("reporting activity failed", "err", err)
-			for _, h := range hosts { // try again next time
-				a.Touch(h)
+			for h, n := range counts { // try again next time
+				a.add(h, n)
 			}
 		}
 		cancel()
@@ -68,7 +77,21 @@ func ReportActivity(ctx context.Context, cp *ControlPlane, a *Activity, every ti
 
 // ReportActivity tells the control plane which apps had requests.
 func (c *ControlPlane) ReportActivity(ctx context.Context, hosts []string) error {
-	body, _ := json.Marshal(map[string][]string{"hosts": hosts})
+	counts := map[string]int{}
+	for _, h := range hosts {
+		counts[h] = 1
+	}
+	return c.ReportCounts(ctx, counts)
+}
+
+// ReportCounts tells the control plane how many requests each app had (for
+// sleeping and autoscaling).
+func (c *ControlPlane) ReportCounts(ctx context.Context, counts map[string]int) error {
+	hosts := make([]string, 0, len(counts))
+	for h := range counts {
+		hosts = append(hosts, h)
+	}
+	body, _ := json.Marshal(map[string]any{"hosts": hosts, "counts": counts})
 	var out map[string]any
 	return c.do(ctx, http.MethodPost, "/v1/activity", strings.NewReader(string(body)), &out)
 }

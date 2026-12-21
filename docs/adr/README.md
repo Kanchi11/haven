@@ -13,5 +13,6 @@ Each significant decision gets a short record: the context, the options consider
 | [0007](0007-many-machines.md) | Many machines: node agents, a scheduler, leases | accepted |
 | [0008](0008-scale-to-zero.md) | Scale to zero: idle apps sleep, a request wakes them | accepted |
 | [0009](0009-postgres-and-leader-election.md) | State in Postgres, one leading control plane, fenced writes | accepted |
+| [0010](0010-autoscaling.md) | Autoscaling on request rate | accepted |
 
 Template: copy `0001`, keep the headings (Context, Options, Decision, Consequences).

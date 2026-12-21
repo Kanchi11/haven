@@ -164,7 +164,8 @@ func (s *Server) appFromHost(host string) (string, bool) {
 // handleActivity: the router reports hosts that had requests (internal).
 func (s *Server) handleActivity(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Hosts []string `json:"hosts"`
+		Hosts  []string       `json:"hosts"`
+		Counts map[string]int `json:"counts"` // requests per host since the router's last report
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad request body"})
@@ -174,6 +175,12 @@ func (s *Server) handleActivity(w http.ResponseWriter, r *http.Request) {
 	for _, h := range req.Hosts {
 		if app, ok := s.appFromHost(h); ok {
 			s.touch(app, now)
+		}
+	}
+	for h, n := range req.Counts {
+		if app, ok := s.appFromHost(h); ok && n > 0 && n < 1<<30 {
+			s.touch(app, now)
+			s.recordRequests(app, n, now)
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{})

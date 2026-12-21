@@ -49,6 +49,17 @@ type App struct {
 	// SleepAfter: seconds without requests before sleeping; 0 = the
 	// platform's default, -1 = never.
 	SleepAfter int `json:"sleep_after,omitempty"`
+	// Autoscale, when set, makes the control plane choose Replicas from the
+	// request rate.
+	Autoscale *Autoscale `json:"autoscale,omitempty"`
+}
+
+// Autoscale keeps between Min and Max copies, aiming for TargetRPS requests
+// per second per copy.
+type Autoscale struct {
+	Min       int     `json:"min"`
+	Max       int     `json:"max"`
+	TargetRPS float64 `json:"target_rps"`
 }
 
 // Copies is Replicas, at least 1.

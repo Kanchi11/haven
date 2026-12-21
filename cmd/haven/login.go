@@ -86,7 +86,7 @@ func (c *cli) login(args []string) error {
 
 func (c *cli) devLogin(email string) (string, string, error) {
 	body, _ := json.Marshal(map[string]string{"email": email})
-	resp, err := c.http.Post(c.server+"/v1/dev/token", "application/json", strings.NewReader(string(body)))
+	resp, err := c.http.Post(c.base()+"/v1/dev/token", "application/json", strings.NewReader(string(body)))
 	if err != nil {
 		return "", "", c.unreachable(err)
 	}

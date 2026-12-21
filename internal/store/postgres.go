@@ -222,3 +222,21 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
 	}
 	return nil
 }
+
+// PutArtifact stores an artifact's bytes under its SHA-256. Storing one that
+// is already there is a no-op: the name is the content.
+func (p *Postgres) PutArtifact(ctx context.Context, sha string, data []byte) error {
+	_, err := p.pool.Exec(ctx, `INSERT INTO haven_artifacts (sha, data, size) VALUES ($1, $2, $3) ON CONFLICT (sha) DO NOTHING`,
+		sha, data, len(data))
+	return err
+}
+
+// GetArtifact returns an artifact's bytes, or ErrNotFound.
+func (p *Postgres) GetArtifact(ctx context.Context, sha string) ([]byte, error) {
+	var data []byte
+	err := p.pool.QueryRow(ctx, `SELECT data FROM haven_artifacts WHERE sha = $1`, sha).Scan(&data)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return data, err
+}

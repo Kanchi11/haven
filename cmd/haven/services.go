@@ -96,7 +96,7 @@ func (c *cli) logs(args []string) error {
 	}
 	q.Set("follow", "1")
 	// Streaming has no overall timeout; Ctrl-C ends it.
-	req, err := http.NewRequest(http.MethodGet, c.server+path+q.Encode(), nil)
+	req, err := http.NewRequest(http.MethodGet, c.base()+path+q.Encode(), nil)
 	if err != nil {
 		return err
 	}
@@ -328,5 +328,42 @@ func (c *cli) wake(args []string) error {
 		return err
 	}
 	fmt.Fprintf(c.out, "Waking %s\n", args[0])
+	return nil
+}
+
+func (c *cli) autoscale(args []string) error {
+	fs := flag.NewFlagSet("autoscale", flag.ContinueOnError)
+	fs.SetOutput(c.err)
+	lo := fs.Int("min", 1, "fewest copies")
+	hi := fs.Int("max", 5, "most copies")
+	target := fs.Float64("target", 50, "requests per second each copy should take")
+	off := fs.Bool("off", false, "stop autoscaling; the copies stay as they are")
+	pos, err := splitArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 {
+		return errors.New("usage: haven autoscale APP --min N --max N --target RPS | --off")
+	}
+	req := map[string]any{"min": *lo, "max": *hi, "target_rps": *target}
+	if *off {
+		req = map[string]any{"off": true}
+	}
+	body, _ := json.Marshal(req)
+	resp, err := c.request(http.MethodPost, "/v1/apps/"+pos[0]+"/autoscale", "application/json", strings.NewReader(string(body)))
+	if err != nil {
+		return c.unreachable(err)
+	}
+	var info struct {
+		Replicas int `json:"replicas"`
+	}
+	if err := decode(resp, &info, http.StatusOK); err != nil {
+		return err
+	}
+	if *off {
+		fmt.Fprintf(c.out, "%s: autoscaling off; %d copies\n", pos[0], info.Replicas)
+	} else {
+		fmt.Fprintf(c.out, "%s: %d to %d copies, about %g requests/s each (now %d)\n", pos[0], *lo, *hi, *target, info.Replicas)
+	}
 	return nil
 }

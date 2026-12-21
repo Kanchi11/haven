@@ -145,6 +145,7 @@ func (s *Server) Handler() http.Handler {
 	}))
 	mux.HandleFunc("POST /v1/apps/{app}/scale", s.user(s.handleScale))
 	mux.HandleFunc("POST /v1/apps/{app}/sleep", s.user(s.handleSleep))
+	mux.HandleFunc("POST /v1/apps/{app}/autoscale", s.user(s.handleAutoscale))
 	mux.HandleFunc("POST /v1/apps/{app}/wake", s.user(s.handleWake))
 	return mux
 }

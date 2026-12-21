@@ -3,6 +3,7 @@ package controlplane
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -583,6 +584,16 @@ func (s *Server) handleArtifact(w http.ResponseWriter, r *http.Request, _ string
 		http.NotFound(w, r)
 		return
 	}
+	if _, err := os.Stat(s.artifactPath(sha)); errors.Is(err, os.ErrNotExist) {
+		// Packed by another control plane (before a takeover): fetch it.
+		if err := s.fetchArtifact(r.Context(), sha); err != nil {
+			if !errors.Is(err, store.ErrNotFound) && !errors.Is(err, os.ErrNotExist) {
+				s.cfg.Log.Error("artifact from shared storage", "sha", sha, "err", err)
+			}
+			http.NotFound(w, r)
+			return
+		}
+	}
 	w.Header().Set("Content-Type", "application/gzip")
 	http.ServeFile(w, r, s.artifactPath(sha))
 }
@@ -631,6 +642,9 @@ func (s *Server) Scale(app, by string, replicas int) error {
 		a := st.Apps[app]
 		if a == nil {
 			return store.ErrNotFound
+		}
+		if a.Autoscale != nil {
+			return fmt.Errorf("autoscaling is on for %s (%d to %d copies): change its limits, or turn it off first", app, a.Autoscale.Min, a.Autoscale.Max)
 		}
 		a.Replicas = replicas
 		return nil
