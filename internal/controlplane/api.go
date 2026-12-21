@@ -108,6 +108,17 @@ func (s *Server) Handler() http.Handler {
 
 	// For the router only.
 	mux.HandleFunc("GET /v1/routes", s.internal(func(w http.ResponseWriter, r *http.Request) {
+		// A control plane that just started (or took over) does not yet know
+		// which copies are running: until machines have reported in, its
+		// routes would be empty and routers would drop every app. Hold the
+		// answer until then; routers keep the routes they have meanwhile.
+		if d := time.Until(s.syncedAt); d > 0 {
+			select {
+			case <-time.After(d):
+			case <-r.Context().Done():
+				return
+			}
+		}
 		after, _ := strconv.ParseUint(r.URL.Query().Get("after"), 10, 64)
 		ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
 		defer cancel()

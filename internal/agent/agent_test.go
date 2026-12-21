@@ -183,7 +183,7 @@ func TestReapsAppsLeftByACrashedAgent(t *testing.T) {
 	pgid := orphan.Process.Pid
 	os.WriteFile(filepath.Join(dir, "run", "web-1"), []byte(strconv.Itoa(pgid)), 0o600)
 
-	if _, err := New(Config{Name: "n1", DataDir: dir, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}); err != nil {
+	if _, err := New(Config{Name: "n1", DataDir: dir, ControlPlane: "http://127.0.0.1:1", Log: slog.New(slog.NewTextHandler(io.Discard, nil))}); err != nil {
 		t.Fatal(err)
 	}
 	deadline := time.Now().Add(5 * time.Second)

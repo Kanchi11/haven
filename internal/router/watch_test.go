@@ -3,11 +3,14 @@ package router
 import (
 	"context"
 	"encoding/json"
+	"github.com/Kanchi11/haven/internal/endpoints"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -96,4 +99,35 @@ func TestReplaceSkipsInvalid(t *testing.T) {
 	if err == nil || table.Len() != 1 {
 		t.Fatalf("err = %v, len = %d", err, table.Len())
 	}
+}
+
+// With every control plane silent (a takeover in progress), the watch tries
+// each once, then waits, instead of spinning between them.
+func TestWatchWaitsWhenNoControlPlaneAnswers(t *testing.T) {
+	addrs := []string{}
+	for i := 0; i < 2; i++ {
+		ln, _ := net.Listen("tcp", "127.0.0.1:0")
+		addrs = append(addrs, "http://"+ln.Addr().String())
+		ln.Close()
+	}
+	var logs strings.Builder
+	log := slog.New(slog.NewTextHandler(&lockedWriter{w: &logs}, nil))
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	WatchEndpoints(ctx, endpoints.MustParse(strings.Join(addrs, ",")), "t", NewTable(), log, nil)
+	tries := strings.Count(logs.String(), "trying the next") + strings.Count(logs.String(), "keeping current routes")
+	if tries > 8 {
+		t.Fatalf("%d attempts in 1.5 s: spinning", tries)
+	}
+}
+
+type lockedWriter struct {
+	mu sync.Mutex
+	w  *strings.Builder
+}
+
+func (l *lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
 }

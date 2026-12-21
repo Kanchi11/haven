@@ -39,6 +39,7 @@ import (
 // Config configures a Server.
 type Config struct {
 	DataDir      string        // state.json and every release's files
+	Store        store.Store   // where state lives; nil: state.json in DataDir
 	Domain       string        // apps are served at <app>.<Domain>
 	PublicPort   int           // the router's port, for URLs shown to users
 	BuildTimeout time.Duration // per build step
@@ -136,11 +137,15 @@ func New(cfg Config) (*Server, error) {
 	if err := os.MkdirAll(filepath.Join(cfg.DataDir, "artifacts"), 0o755); err != nil {
 		return nil, err
 	}
-	st, err := store.OpenFile(filepath.Join(cfg.DataDir, "state.json"))
-	if err != nil {
-		return nil, err
+	st := cfg.Store
+	if st == nil {
+		f, err := store.OpenFile(filepath.Join(cfg.DataDir, "state.json"))
+		if err != nil {
+			return nil, err
+		}
+		st = f
 	}
-	err = st.Update(func(s *store.State) error {
+	err := st.Update(func(s *store.State) error {
 		for _, r := range s.Releases {
 			if r.Status == store.Building || r.Status == store.Starting {
 				r.Status, r.Error, r.Finished = store.Failed, "control plane restarted during the deploy", time.Now()

@@ -22,6 +22,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"github.com/Kanchi11/haven/internal/endpoints"
 	"io"
 	"log/slog"
 	"net/http"
@@ -93,8 +94,9 @@ type Agent struct {
 	http *http.Client
 	ship *shipper
 
-	partitioned atomic.Bool   // chaos drill: the network to the control plane is cut
-	beat        chan struct{} // an app changed state: report it now, not at the next tick
+	partitioned atomic.Bool     // chaos drill: the network to the control plane is cut
+	beat        chan struct{}   // an app changed state: report it now, not at the next tick
+	cps         *endpoints.List // control planes: only the leader answers
 
 	mu      sync.Mutex
 	insts   map[string]*instance
@@ -110,13 +112,17 @@ func New(cfg Config) (*Agent, error) {
 	if !nodeName.MatchString(cfg.Name) {
 		return nil, fmt.Errorf("agent: node name %q must be lowercase letters, digits and -", cfg.Name)
 	}
+	cps, err := endpoints.Parse(cfg.ControlPlane)
+	if err != nil {
+		return nil, fmt.Errorf("agent: %w", err)
+	}
 	for _, d := range []string{"artifacts", "builds", "apps", "run"} {
 		if err := os.MkdirAll(filepath.Join(cfg.DataDir, d), 0o700); err != nil {
 			return nil, err
 		}
 	}
 	a := &Agent{cfg: cfg, http: &http.Client{}, insts: map[string]*instance{}, builds: map[string]*sync.Mutex{},
-		beat: make(chan struct{}, 1)}
+		beat: make(chan struct{}, 1), cps: cps}
 	a.ship = &shipper{a: a, max: 10_000}
 	a.reapOrphans()
 	return a, nil
@@ -200,7 +206,8 @@ func (a *Agent) do(ctx context.Context, method, path string, body, out any) erro
 		}
 		rd = bytes.NewReader(b)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, a.cfg.ControlPlane+path, rd)
+	base := a.cps.Base()
+	req, err := http.NewRequestWithContext(ctx, method, base+path, rd)
 	if err != nil {
 		return err
 	}
@@ -210,6 +217,9 @@ func (a *Agent) do(ctx context.Context, method, path string, body, out any) erro
 	}
 	resp, err := a.http.Do(req)
 	if err != nil {
+		if endpoints.Unreachable(err) {
+			a.cps.Failed(base) // a standby, or a control plane that stopped: try the next
+		}
 		return err
 	}
 	defer resp.Body.Close()
@@ -596,12 +606,16 @@ func (a *Agent) download(ctx context.Context, sha string) (string, error) {
 	if _, err := os.Stat(final); err == nil {
 		return final, nil
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.cfg.ControlPlane+"/v1/artifacts/"+sha, nil)
+	base := a.cps.Base()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/v1/artifacts/"+sha, nil)
 	if err != nil {
 		return "", err
 	}
 	req.Header.Set("Authorization", "Bearer "+a.cfg.Token)
 	resp, err := a.http.Do(req)
+	if err != nil && endpoints.Unreachable(err) {
+		a.cps.Failed(base)
+	}
 	if err != nil {
 		return "", err
 	}

@@ -25,6 +25,7 @@ import (
 type Config struct {
 	URL         string
 	Host        string // Host header, to reach one app through a router
+	Headers     http.Header
 	Concurrency int
 	Duration    time.Duration
 	Rate        float64 // requests per second; 0: closed loop
@@ -105,6 +106,9 @@ func Run(ctx context.Context, cfg Config) (*Result, error) {
 		}
 		if cfg.Host != "" {
 			req.Host = cfg.Host
+		}
+		for k, vs := range cfg.Headers {
+			req.Header[k] = vs
 		}
 		resp, err := client.Do(req)
 		if err != nil {

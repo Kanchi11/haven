@@ -12,6 +12,19 @@ jobs:
   test:
     name: Go (format, vet, race tests, build)
     runs-on: ubuntu-latest
+    services:
+      postgres:  # for the Postgres store and leader election tests
+        image: postgres:16
+        env:
+          POSTGRES_USER: haven
+          POSTGRES_PASSWORD: haven
+          POSTGRES_DB: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U haven"
+          --health-interval 2s --health-timeout 5s --health-retries 15
+    env:
+      HAVEN_TEST_POSTGRES: postgres://haven:haven@127.0.0.1:5432/postgres?sslmode=disable
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5

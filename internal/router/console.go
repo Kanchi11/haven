@@ -1,6 +1,7 @@
 package router
 
 import (
+	"github.com/Kanchi11/haven/internal/endpoints"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -16,8 +17,9 @@ import (
 // permission check of the API still applies to that user.
 type Console struct {
 	ControlPlane *url.URL
-	Token        string // the internal token
-	Dir          string // the built dashboard (web/dist); "" shows a placeholder
+	Endpoints    *endpoints.List // several control planes: overrides ControlPlane
+	Token        string          // the internal token
+	Dir          string          // the built dashboard (web/dist); "" shows a placeholder
 
 	proxy *httputil.ReverseProxy
 }
@@ -44,10 +46,14 @@ func (c *Console) init() {
 	c.proxy = &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			user := pr.In.Header.Get(userHeader)
-			pr.SetURL(c.ControlPlane)
+			target := c.ControlPlane
+			if c.Endpoints != nil {
+				target, _ = url.Parse(c.Endpoints.Base()) // validated by endpoints.Parse
+			}
+			pr.SetURL(target)
 			pr.Out.URL.Path = strings.TrimPrefix(pr.In.URL.Path, "/api")
 			pr.Out.URL.RawPath = ""
-			pr.Out.Host = c.ControlPlane.Host
+			pr.Out.Host = target.Host
 			pr.Out.Header.Set("Authorization", "Bearer "+c.Token)
 			pr.Out.Header.Set(onBehalfHeader, user)
 			// The control plane needs neither the browser's cookies nor
@@ -62,7 +68,11 @@ func (c *Console) init() {
 			}
 		},
 		FlushInterval: -1, // stream server-sent events (live logs) without buffering
-		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			if c.Endpoints != nil && endpoints.Unreachable(err) {
+				// r is the outgoing request: its URL is the base it was sent to.
+				c.Endpoints.Failed(r.URL.Scheme + "://" + r.URL.Host)
+			}
 			http.Error(w, `{"error":"the control plane is not reachable"}`, http.StatusBadGateway)
 		},
 	}

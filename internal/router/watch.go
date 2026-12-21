@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/Kanchi11/haven/internal/endpoints"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -21,17 +22,33 @@ import (
 // token is the internal token; onChange, if set, runs after every update (the
 // gate uses it to forget cached permission answers).
 func Watch(ctx context.Context, controlPlane, token string, table *Table, log *slog.Logger, onChange func()) {
+	WatchEndpoints(ctx, endpoints.MustParse(controlPlane), token, table, log, onChange)
+}
+
+// WatchEndpoints is Watch over several control planes, following the leader.
+func WatchEndpoints(ctx context.Context, cps *endpoints.List, token string, table *Table, log *slog.Logger, onChange func()) {
 	client := &http.Client{Timeout: 40 * time.Second} // longer than the server's 25 s hold
 	var epoch string
 	var version uint64
 	delay := time.Second
+	misses := 0 // control planes in a row that did not answer
 	for ctx.Err() == nil {
-		u := fmt.Sprintf("%s/v1/routes?epoch=%s&after=%d", controlPlane, url.QueryEscape(epoch), version)
+		base := cps.Base()
+		u := fmt.Sprintf("%s/v1/routes?epoch=%s&after=%d", base, url.QueryEscape(epoch), version)
 		asked := time.Now()
 		next, err := fetchRoutes(ctx, client, u, token)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
+			}
+			if endpoints.Unreachable(err) && cps.Len() > 1 {
+				cps.Failed(base)
+				misses++
+				if misses < cps.Len() {
+					log.Warn("control plane not answering; trying the next", "was", base, "now", cps.Base())
+					continue // no wait: the next one may already lead
+				}
+				misses = 0 // tried every one: wait before the next round
 			}
 			log.Warn("control plane unreachable; keeping current routes", "err", err, "retry_in", delay)
 			select {
@@ -43,6 +60,7 @@ func Watch(ctx context.Context, controlPlane, token string, table *Table, log *s
 			continue
 		}
 		delay = time.Second
+		misses = 0
 		if next.Epoch == epoch && next.Version == version {
 			// The long poll ended with no change. A server that answers at
 			// once instead of holding the request must not make us spin.

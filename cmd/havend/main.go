@@ -13,6 +13,8 @@ import (
 	"flag"
 	"fmt"
 	"github.com/Kanchi11/haven/internal/backup"
+	"github.com/Kanchi11/haven/internal/leader"
+	"github.com/Kanchi11/haven/internal/store"
 	"log/slog"
 	"net"
 	"net/http"
@@ -37,6 +39,8 @@ func main() {
 	publicPort := flag.Int("public-port", 8080, "the router's port, used in app URLs")
 	devLogin := flag.Bool("dev-login", false, "allow password-less sign-in from this machine (haven login --dev EMAIL)")
 	sleepAfter := flag.Duration("sleep-after", 15*time.Minute, "put apps to sleep after this long without requests (0: never)")
+	postgres := flag.String("postgres", os.Getenv("HAVEN_POSTGRES"), "keep state in this Postgres database (default $HAVEN_POSTGRES); several havend may share it, one leads")
+	leaseTTL := flag.Duration("lease", 5*time.Second, "with --postgres: leadership lease length")
 	flag.Parse()
 	if *sleepAfter == 0 {
 		*sleepAfter = -1
@@ -46,13 +50,55 @@ func main() {
 	if *devLogin {
 		log.Warn("dev login is on: anyone on this machine can sign in as anyone")
 	}
-	if err := run(*listen, controlplane.Config{DataDir: *data, Domain: *domain, PublicPort: *publicPort, DevLogin: *devLogin, SleepAfter: *sleepAfter, Log: log}); err != nil {
+	cfg := controlplane.Config{DataDir: *data, Domain: *domain, PublicPort: *publicPort, DevLogin: *devLogin, SleepAfter: *sleepAfter, Log: log}
+	var err error
+	if *postgres != "" {
+		err = runLeader(*listen, *postgres, *leaseTTL, cfg)
+	} else {
+		err = run(*listen, cfg, nil)
+	}
+	if err != nil {
 		log.Error("havend stopped", "err", err)
 		os.Exit(1)
 	}
 }
 
-func run(listen string, cfg controlplane.Config) error {
+// runLeader keeps state in Postgres: it waits until it holds the leadership
+// lease, then runs the control plane. If the lease is lost it stops at once
+// (its writes are refused anyway) and exits, so a supervisor restarts it as a
+// standby. On a planned shutdown it resigns, so a standby takes over without
+// waiting for the lease to expire.
+func runLeader(listen, dsn string, ttl time.Duration, cfg controlplane.Config) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	pg, err := store.OpenPostgres(ctx, dsn)
+	if err != nil {
+		return err
+	}
+	defer pg.Close()
+	el := &leader.Elector{Pool: pg.Pool(), Name: "control-plane", Holder: leader.NewHolderID(), TTL: ttl, Log: cfg.Log}
+	term, err := el.Campaign(ctx)
+	if err != nil {
+		return nil // interrupted while standing by
+	}
+	pg.SetFence(store.Fence{Name: el.Name, Holder: el.Holder, Term: term})
+	if err := pg.Reload(ctx); err != nil {
+		return err
+	}
+	cfg.Log.Info("leading", "term", term, "holder", el.Holder)
+	holdCtx, release := context.WithCancel(context.Background())
+	defer release()
+	lost := el.Hold(holdCtx, term)
+	cfg.Store = pg
+	err = run(listen, cfg, lost)
+	release()
+	rctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	el.Resign(rctx, term)
+	return err
+}
+
+func run(listen string, cfg controlplane.Config, lost <-chan struct{}) error {
 	if host, _, err := net.SplitHostPort(listen); err == nil {
 		if ip := net.ParseIP(host); host == "" || (ip != nil && !ip.IsLoopback()) {
 			cfg.Log.Warn("the API has no login yet; anyone who can reach this address can deploy code", "listen", listen)
@@ -76,6 +122,8 @@ func run(listen string, cfg controlplane.Config) error {
 	select {
 	case err = <-errc:
 	case <-ctx.Done():
+	case <-lost: // nil without Postgres: never ready
+		err = errors.New("leadership lost")
 	}
 	cfg.Log.Info("shutting down: stopping apps")
 	// Close first: it ends the routers' long polls and stops every app;

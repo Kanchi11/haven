@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/Kanchi11/haven/internal/endpoints"
 	"html/template"
 	"log/slog"
 	"net"
@@ -544,9 +545,17 @@ func cliConfirm(w http.ResponseWriter, email string, port int, state, csrf strin
 
 // ControlPlane is the router's client for the control plane's internal API.
 type ControlPlane struct {
-	URL   string
-	Token string // the internal token
-	HTTP  *http.Client
+	URL       string          // one control plane; or
+	Endpoints *endpoints.List // several, of which the leader answers
+	Token     string          // the internal token
+	HTTP      *http.Client
+}
+
+func (c *ControlPlane) base() string {
+	if c.Endpoints != nil {
+		return c.Endpoints.Base()
+	}
+	return c.URL
 }
 
 // CanView asks whether email may view app.
@@ -572,10 +581,11 @@ func (c *ControlPlane) MintToken(ctx context.Context, email string) (string, err
 func (c *ControlPlane) do(ctx context.Context, method, path string, body *strings.Reader, v any) error {
 	var req *http.Request
 	var err error
+	base := c.base()
 	if body != nil {
-		req, err = http.NewRequestWithContext(ctx, method, c.URL+path, body)
+		req, err = http.NewRequestWithContext(ctx, method, base+path, body)
 	} else {
-		req, err = http.NewRequestWithContext(ctx, method, c.URL+path, nil)
+		req, err = http.NewRequestWithContext(ctx, method, base+path, nil)
 	}
 	if err != nil {
 		return err
@@ -587,6 +597,9 @@ func (c *ControlPlane) do(ctx context.Context, method, path string, body *string
 	}
 	resp, err := client.Do(req)
 	if err != nil {
+		if c.Endpoints != nil && endpoints.Unreachable(err) {
+			c.Endpoints.Failed(base)
+		}
 		return err
 	}
 	defer resp.Body.Close()

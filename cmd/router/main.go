@@ -12,6 +12,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/Kanchi11/haven/internal/endpoints"
 	"log/slog"
 	"net"
 	"net/http"
@@ -38,7 +39,7 @@ func (r *routeFlags) Set(v string) error { *r = append(*r, v); return nil }
 func main() {
 	listen := flag.String("listen", ":8080", "address for app traffic")
 	admin := flag.String("admin", ":8081", "address for health checks")
-	controlPlane := flag.String("control-plane", "", "control plane URL to take routes from, e.g. http://127.0.0.1:8090")
+	controlPlane := flag.String("control-plane", "", "control plane URL(s) to take routes from, comma-separated when several share Postgres, e.g. http://127.0.0.1:8090")
 	home, _ := os.UserHomeDir()
 	data := flag.String("data", filepath.Join(home, ".haven"), "the control plane's data folder (for its shared secrets)")
 	domain := flag.String("domain", "localhost", "apps are served at <app>.<domain>; sign-in at login.<domain>")
@@ -104,6 +105,13 @@ func run(o options, log *slog.Logger) error {
 	activity := router.NewActivity()
 	var gate *router.Gate
 	var internalToken string
+	var cps *endpoints.List
+	if controlPlane != "" {
+		var err error
+		if cps, err = endpoints.Parse(controlPlane); err != nil {
+			return fmt.Errorf("bad --control-plane: %w", err)
+		}
+	}
 	if controlPlane != "" {
 		secrets, err := auth.WaitForSecrets(o.data, 15*time.Second)
 		if err != nil {
@@ -120,7 +128,7 @@ func run(o options, log *slog.Logger) error {
 			port, _ = strconv.Atoi(p)
 		}
 		gate = &router.Gate{Key: secrets.SessionKey, Domain: o.domain, Port: port, Scheme: scheme, DevLogin: o.devLogin, TrustProxy: o.trustProxy, Log: log,
-			Access: &router.ControlPlane{URL: strings.TrimRight(controlPlane, "/"), Token: secrets.InternalToken}}
+			Access: &router.ControlPlane{Endpoints: cps, Token: secrets.InternalToken}}
 		if o.issuer != "" {
 			redirect := fmt.Sprintf("%s://login.%s:%d/oidc/callback", scheme, o.domain, port)
 			if (scheme == "http" && port == 80) || (scheme == "https" && port == 443) {
@@ -134,7 +142,7 @@ func run(o options, log *slog.Logger) error {
 			}
 			log.Info("sign-in provider ready", "issuer", o.issuer, "redirect_uri", redirect)
 		}
-		cpURL, err := url.Parse(strings.TrimRight(controlPlane, "/"))
+		cpURL, err := url.Parse(cps.Base())
 		if err != nil {
 			return fmt.Errorf("bad --control-plane: %w", err)
 		}
@@ -146,7 +154,7 @@ func run(o options, log *slog.Logger) error {
 		// asking: strangers cannot wake (and run up the cost of) an app.
 		cp := gate.Access.(*router.ControlPlane)
 		proxyHandler.EnableSleep(cp.Wake, 30*time.Second, activity)
-		gate.Console = &router.Console{ControlPlane: cpURL, Token: secrets.InternalToken, Dir: o.consoleDir}
+		gate.Console = &router.Console{ControlPlane: cpURL, Endpoints: cps, Token: secrets.InternalToken, Dir: o.consoleDir}
 		log.Info("console", "url", fmt.Sprintf("%s://console.%s:%d", scheme, o.domain, port), "files", o.consoleDir)
 		if gate.OIDC == nil && !o.devLogin {
 			log.Warn("no sign-in method: start with --oidc-issuer, or --dev-login on your own machine")
@@ -183,7 +191,7 @@ func run(o options, log *slog.Logger) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if controlPlane != "" {
-		go router.Watch(ctx, strings.TrimRight(controlPlane, "/"), internalToken, table, log, gate.ForgetAccess)
+		go router.WatchEndpoints(ctx, cps, internalToken, table, log, gate.ForgetAccess)
 		go router.ReportActivity(ctx, gate.Access.(*router.ControlPlane), activity, 5*time.Second, log)
 	}
 	select {
