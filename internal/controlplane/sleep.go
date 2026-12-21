@@ -168,6 +168,8 @@ func (s *Server) handleActivity(w http.ResponseWriter, r *http.Request) {
 		Counts map[string]int `json:"counts"` // requests per host since the router's last report
 		// Outcomes per host while its app has a canary.
 		Outcomes map[string]Outcome `json:"outcomes"`
+		// Request stats per host, for charts and SLOs.
+		Stats map[string]Stats `json:"stats"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad request body"})
@@ -183,6 +185,11 @@ func (s *Server) handleActivity(w http.ResponseWriter, r *http.Request) {
 		if app, ok := s.appFromHost(h); ok && n > 0 && n < 1<<30 {
 			s.touch(app, now)
 			s.recordRequests(app, n, now)
+		}
+	}
+	for h, x := range req.Stats {
+		if app, ok := s.appFromHost(h); ok && x.valid() {
+			s.recordStats(app, x, now)
 		}
 	}
 	for h, o := range req.Outcomes {

@@ -58,6 +58,17 @@ type App struct {
 	// CanaryPercent is the share of requests the Pending release gets now
 	// (0: none, or not a canary deploy).
 	CanaryPercent int `json:"canary_percent,omitempty"`
+	// SLO, when set, replaces the platform's default objectives.
+	SLO *SLO `json:"slo,omitempty"`
+}
+
+// SLO is an app's service level objectives: Availability is the share of
+// requests that must not fail; LatencyTarget the share that must answer
+// within LatencyMS milliseconds.
+type SLO struct {
+	Availability  float64 `json:"availability"`
+	LatencyMS     float64 `json:"latency_ms"`
+	LatencyTarget float64 `json:"latency_target"`
 }
 
 // Canary is how a new release is tried: for each step's percentage of the

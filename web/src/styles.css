@@ -96,3 +96,23 @@ details.danger > * + * { margin-top: 0.75rem; }
 
 .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 .dot-closed { color: var(--bad); }
+
+.charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(18rem, 1fr)); gap: 1rem; }
+.chart { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 0.75rem 0.9rem 0.5rem; position: relative; }
+.chart h3 { margin: 0; font-size: 0.9rem; font-weight: 600; }
+.chart .now { font-size: 1.35rem; font-weight: 650; font-variant-numeric: tabular-nums; }
+.chart svg { display: block; width: 100%; height: 9rem; overflow: visible; touch-action: none; }
+.chart .grid { stroke: var(--line); stroke-width: 1; }
+.chart .axis { fill: var(--muted); font-size: 10px; font-variant-numeric: tabular-nums; }
+.chart .series { fill: none; stroke: var(--accent); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.chart .target { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 4 3; }
+.chart .cross { stroke: var(--muted); stroke-width: 1; }
+.chart .marker { fill: var(--accent); stroke: var(--panel); stroke-width: 2; }
+.tip { position: absolute; top: 2.2rem; pointer-events: none; background: var(--text); color: var(--bg); font-size: 0.8rem; padding: 0.25rem 0.5rem; border-radius: 6px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.slos { display: grid; grid-template-columns: repeat(auto-fit, minmax(18rem, 1fr)); gap: 1rem; }
+.slo { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 0.75rem 0.9rem; }
+.slo h3 { margin: 0 0 0.3rem; }
+.status-ok { color: var(--ok); font-weight: 600; }
+.status-bad { color: var(--bad); font-weight: 600; }
+.status-ok::before { content: "✓ "; }
+.status-bad::before { content: "! "; }

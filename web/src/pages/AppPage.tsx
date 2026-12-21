@@ -7,9 +7,11 @@ import { Logs } from "./tabs/Logs";
 import { Sharing } from "./tabs/Sharing";
 import { Secrets } from "./tabs/Secrets";
 import { Audit } from "./tabs/Audit";
+import { Metrics } from "./tabs/Metrics";
 
 const tabs = [
   { id: "", label: "Overview" },
+  { id: "metrics", label: "Metrics" },
   { id: "logs", label: "Logs" },
   { id: "sharing", label: "Sharing" },
   { id: "secrets", label: "Secrets" },
@@ -46,6 +48,7 @@ export function AppPage() {
             ))}
           </nav>
           {tab === "" && <Overview info={info.data} onChange={info.reload} />}
+          {tab === "metrics" && <Metrics app={name} />}
           {tab === "logs" && <Logs app={name} />}
           {tab === "sharing" && <Sharing app={name} />}
           {tab === "secrets" && <Secrets app={name} />}

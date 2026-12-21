@@ -15,5 +15,6 @@ Each significant decision gets a short record: the context, the options consider
 | [0009](0009-postgres-and-leader-election.md) | State in Postgres, one leading control plane, fenced writes | accepted |
 | [0010](0010-autoscaling.md) | Autoscaling on request rate | accepted |
 | [0011](0011-canary-deploys.md) | Canary deploys with automatic rollback | accepted |
+| [0012](0012-metrics-slos-and-alerts.md) | Request metrics, SLOs and burn-rate alerts | accepted |
 
 Template: copy `0001`, keep the headings (Context, Options, Decision, Consequences).

@@ -173,7 +173,11 @@ func run(o options, log *slog.Logger) error {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		fmt.Fprintf(w, "ok %s routes=%d\n", version.Version, table.Len())
 	})
-	mux.HandleFunc("GET /tls-allow", router.TLSAsk(table, o.domain)) // for Caddy's on-demand TLS
+	mux.HandleFunc("GET /tls-allow", router.TLSAsk(table, o.domain))              // for Caddy's on-demand TLS
+	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, _ *http.Request) { // Prometheus
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+		proxyHandler.Metrics().WritePrometheus(w)
+	})
 	adminSrv := &http.Server{Addr: admin, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 
 	errc := make(chan error, 2)

@@ -27,3 +27,14 @@ A closed-loop tester waits for each answer before sending the next request. When
 - The same tests on the AWS instance, with the tester on a separate machine (M5.5).
 - Profiles (`pprof`) of the router at its limit, to find what each request costs.
 - Wake-up after sleep: measured separately in [ADR 0008](adr/0008-scale-to-zero.md): about 0.2 s for a Flask app, 1–4 ms for a static site.
+
+## Cost of measuring every request (M5.5)
+
+Same machine and method as the router benchmark above: a static app, 32 connections, 15 s, through the router with request metrics on.
+
+| | Requests/s | p50 | p99 |
+| --- | --- | --- | --- |
+| Before metrics | 8,409 | | 9.89 ms |
+| With metrics | 8,778 | 3.42 ms | 9.41 ms |
+
+The difference is within run-to-run noise: measuring adds no visible cost.

@@ -43,6 +43,8 @@ Open `http://notes.localhost:8080` in Chrome and sign in as `sam@example.com`: y
 | `haven sleep APP [--after 30m\|--never]`, `haven wake APP` | put an app to sleep now, or set how long it may sit idle; wake it |
 | `haven autoscale APP --min 1 --max 5 --target 50` | copies follow traffic: about 50 requests/s per copy ([ADR 0010](docs/adr/0010-autoscaling.md)) |
 | `haven canary APP --steps 10,50 --bake 60s` | new releases get 10%, then 50% of requests first, and roll back on their own if they fail more often than the serving release ([ADR 0011](docs/adr/0011-canary-deploys.md)) |
+| `haven metrics APP` | requests/s, failure rate, p50/p95/p99 and SLO status; the console's Metrics tab charts them ([ADR 0012](docs/adr/0012-metrics-slos-and-alerts.md)) |
+| `haven slo APP --availability 99.5 --latency 500ms` | set the app's objectives; burn-rate alerts fire when the error budget is spent too fast |
 | `haven apps`, `haven delete APP` | |
 
 **Add a machine:** in another terminal, `./bin/haven-agent --name node-2 --data /tmp/haven-node-2`. Then `haven scale notes 2` puts one copy on each; stop a machine with Ctrl-C and watch `haven nodes` and the console move its copy.

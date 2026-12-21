@@ -168,6 +168,9 @@ type AuditEvent struct {
 // auditf records an event in the app's audit log and the platform-wide one.
 func (s *Server) auditf(app, actor, action, format string, args ...any) {
 	ev := AuditEvent{Time: time.Now().UTC(), App: app, Actor: actor, Action: action, Detail: fmt.Sprintf(format, args...)}
+	if s.metrics != nil {
+		s.events.Inc(action)
+	}
 	line, _ := json.Marshal(ev)
 	for _, name := range []string{app, "_platform"} {
 		if l, err := s.audit.Log(name); err == nil {

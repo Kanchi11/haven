@@ -149,6 +149,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/apps/{app}/sleep", s.user(s.handleSleep))
 	mux.HandleFunc("POST /v1/apps/{app}/autoscale", s.user(s.handleAutoscale))
 	mux.HandleFunc("POST /v1/apps/{app}/canary", s.user(s.handleCanary))
+	mux.HandleFunc("GET /v1/apps/{app}/metrics", s.user(s.handleMetrics))
+	mux.HandleFunc("POST /v1/apps/{app}/slo", s.user(s.handleSLO))
+	mux.HandleFunc("GET /metrics", s.internal(s.handlePrometheus))
 	mux.HandleFunc("POST /v1/apps/{app}/wake", s.user(s.handleWake))
 	return mux
 }

@@ -31,6 +31,30 @@ export type AuditEvent = { time: string; app: string; actor?: string; action: st
 
 export type LogEntry = { seq: number; time: string; stream: "stdout" | "stderr" | "system"; release?: string; line: string };
 
+export type MetricsPoint = {
+  t: string;
+  requests: number;
+  rps: number;
+  errors: number;
+  error_rate: number;
+  p50_ms?: number;
+  p95_ms?: number;
+  p99_ms?: number;
+};
+export type SLO = { availability: number; latency_ms: number; latency_target: number };
+export type SLIReport = { objective: number; good: number; total: number; actual?: number; burn_rates: Record<string, number> };
+export type Alert = { app: string; sli: string; rule: string; since: string; burn_rate: number };
+export type MetricsReport = {
+  window: string;
+  step: string;
+  points: MetricsPoint[];
+  totals: MetricsPoint;
+  slo: SLO;
+  slis: { availability: SLIReport; latency: SLIReport };
+  alerts: Alert[];
+  history: string;
+};
+
 export class ApiError extends Error {
   constructor(
     public status: number,
@@ -96,6 +120,8 @@ export const api = {
   secrets: async (name: string) => (await call<{ secrets: SecretInfo[] }>("GET", `${app(name)}/secrets`)).secrets,
   setSecrets: async (name: string, set: Record<string, string>, unset: string[] = []) =>
     (await call<{ secrets: SecretInfo[] }>("POST", `${app(name)}/secrets`, { set, unset })).secrets,
+  metrics: (name: string, window: string) =>
+    call<MetricsReport>("GET", `${app(name)}/metrics?window=${encodeURIComponent(window)}`),
   audit: async (name: string) => (await call<{ events: AuditEvent[] }>("GET", `${app(name)}/audit`)).events,
 };
 

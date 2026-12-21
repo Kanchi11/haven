@@ -33,6 +33,7 @@ import (
 	"github.com/Kanchi11/haven/internal/authz"
 	"github.com/Kanchi11/haven/internal/detect"
 	"github.com/Kanchi11/haven/internal/logstore"
+	"github.com/Kanchi11/haven/internal/metrics"
 	"github.com/Kanchi11/haven/internal/store"
 	"github.com/Kanchi11/haven/internal/vault"
 )
@@ -47,12 +48,14 @@ type Config struct {
 	RateWindow, StabilizeFor, AutoscaleEvery time.Duration
 	// CanaryCheckEvery: how often a canary's error rate is judged (default 1s).
 	CanaryCheckEvery time.Duration
-	Domain           string        // apps are served at <app>.<Domain>
-	PublicPort       int           // the router's port, for URLs shown to users
-	BuildTimeout     time.Duration // per build step
-	StartTimeout     time.Duration // for a new instance to answer HTTP
-	KeepReleases     int           // release folders kept per app, current included
-	DevLogin         bool          // allow password-less sign-in from this machine (development only)
+	// AlertEvery: how often SLO burn-rate alerts are evaluated (default 30s).
+	AlertEvery   time.Duration
+	Domain       string        // apps are served at <app>.<Domain>
+	PublicPort   int           // the router's port, for URLs shown to users
+	BuildTimeout time.Duration // per build step
+	StartTimeout time.Duration // for a new instance to answer HTTP
+	KeepReleases int           // release folders kept per app, current included
+	DevLogin     bool          // allow password-less sign-in from this machine (development only)
 	// LeaseTTL: a node that has not sent a heartbeat for this long is gone.
 	LeaseTTL time.Duration
 	// SyncGrace: after starting, wait this long to hear from nodes before
@@ -92,6 +95,9 @@ func (c *Config) defaults() {
 	}
 	if c.StabilizeFor == 0 {
 		c.StabilizeFor = time.Minute
+	}
+	if c.AlertEvery == 0 {
+		c.AlertEvery = 30 * time.Second
 	}
 	if c.CanaryCheckEvery == 0 {
 		c.CanaryCheckEvery = time.Second
@@ -141,6 +147,12 @@ type Server struct {
 
 	canaryMu      sync.Mutex
 	canaryWindows map[string]*Outcome // app -> outcomes since its canary step began
+
+	obsMu   sync.Mutex
+	series  map[string]*ring  // app -> six hours of request stats
+	alerts  map[string]Alert  // firing, by alertKey
+	metrics *metrics.Registry // the control plane's own, for Prometheus
+	events  metrics.Counter
 
 	routesMu      sync.Mutex
 	epoch         string // random per start; versions restart at 0 with it
@@ -214,6 +226,7 @@ func New(cfg Config) (*Server, error) {
 		syncedAt: time.Now().Add(cfg.SyncGrace), kickCh: make(chan struct{}, 1),
 		started: time.Now(), lastActive: map[string]time.Time{}, traffic: map[string][]sample{}, decisions: map[string][]decision{}, wakeStarted: map[string]time.Time{},
 		canaryWindows: map[string]*Outcome{},
+		series:        map[string]*ring{}, alerts: map[string]Alert{},
 		routesChanged: make(chan struct{}),
 		epoch:         newEpoch(),
 		ctx:           ctx, cancel: cancel,
@@ -221,9 +234,11 @@ func New(cfg Config) (*Server, error) {
 	if err := s.migrateArtifacts(); err != nil {
 		return nil, err
 	}
-	s.wg.Add(2)
+	s.initMetrics()
+	s.wg.Add(3)
 	go s.scheduleLoop()
 	go s.autoscaleLoop()
+	go s.alertLoop()
 	return s, nil
 }
 
@@ -665,6 +680,7 @@ func (s *Server) DeleteApp(app string) error {
 		return err
 	}
 	s.kick() // the scheduler drops the app's copies; agents stop them and delete its data
+	s.forgetMetrics(app)
 	var remove []authz.Tuple
 	for _, t := range s.authz.Tuples() {
 		if t.Object == appObject(app) {

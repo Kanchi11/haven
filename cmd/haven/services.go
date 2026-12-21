@@ -416,3 +416,126 @@ func (c *cli) canary(args []string) error {
 	}
 	return nil
 }
+
+type metricsPoint struct {
+	Time      time.Time `json:"t"`
+	Requests  int64     `json:"requests"`
+	RPS       float64   `json:"rps"`
+	Errors    int64     `json:"errors"`
+	ErrorRate float64   `json:"error_rate"`
+	P50       *float64  `json:"p50_ms"`
+	P95       *float64  `json:"p95_ms"`
+	P99       *float64  `json:"p99_ms"`
+}
+
+func ms(p *float64) string {
+	if p == nil {
+		return "-"
+	}
+	return strconv.FormatFloat(*p, 'f', 1, 64) + " ms"
+}
+
+func (c *cli) metrics(args []string) error {
+	fs := flag.NewFlagSet("metrics", flag.ContinueOnError)
+	fs.SetOutput(c.err)
+	window := fs.Duration("window", time.Hour, "how far back (up to 6h)")
+	steps := fs.Int("rows", 12, "rows in the table")
+	pos, err := splitArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 || *steps < 1 {
+		return errors.New("usage: haven metrics APP [--window 1h] [--rows 12]")
+	}
+	step := (*window / time.Duration(*steps)).Truncate(10 * time.Second)
+	q := url.Values{"window": {window.String()}, "step": {max(step, 10*time.Second).String()}}
+	resp, err := c.request(http.MethodGet, "/v1/apps/"+pos[0]+"/metrics?"+q.Encode(), "", nil)
+	if err != nil {
+		return c.unreachable(err)
+	}
+	var rep struct {
+		Points []metricsPoint `json:"points"`
+		Totals metricsPoint   `json:"totals"`
+		SLO    struct {
+			Availability  float64 `json:"availability"`
+			LatencyMS     float64 `json:"latency_ms"`
+			LatencyTarget float64 `json:"latency_target"`
+		} `json:"slo"`
+		SLIs map[string]struct {
+			Objective float64            `json:"objective"`
+			Actual    *float64           `json:"actual"`
+			BurnRates map[string]float64 `json:"burn_rates"`
+		} `json:"slis"`
+		Alerts []struct {
+			SLI, Rule string
+			BurnRate  float64 `json:"burn_rate"`
+			Since     time.Time
+		} `json:"alerts"`
+		History string `json:"history"`
+	}
+	if err := decode(resp, &rep, http.StatusOK); err != nil {
+		return err
+	}
+	fmt.Fprintf(c.out, "%-8s %9s %8s %10s %10s %10s\n", "TIME", "REQ/S", "ERRORS", "P50", "P95", "P99")
+	for _, p := range rep.Points {
+		fmt.Fprintf(c.out, "%-8s %9.1f %7.2f%% %10s %10s %10s\n", p.Time.Local().Format("15:04:05"), p.RPS, 100*p.ErrorRate, ms(p.P50), ms(p.P95), ms(p.P99))
+	}
+	t := rep.Totals
+	fmt.Fprintf(c.out, "\nLast %s: %d requests, %d failed (%.2f%%), p50 %s, p99 %s\n", *window, t.Requests, t.Errors, 100*t.ErrorRate, ms(t.P50), ms(t.P99))
+	for _, name := range []string{"availability", "latency"} {
+		s := rep.SLIs[name]
+		what := fmt.Sprintf("%.4g%% of requests succeed", 100*s.Objective)
+		if name == "latency" {
+			what = fmt.Sprintf("%.4g%% answer within %g ms", 100*s.Objective, rep.SLO.LatencyMS)
+		}
+		actual := "no requests"
+		if s.Actual != nil {
+			actual = fmt.Sprintf("%.3f%%", 100**s.Actual)
+		}
+		fmt.Fprintf(c.out, "SLO %-12s %-34s now %-10s burn 5m %.1fx, 1h %.1fx\n", name, what, actual, s.BurnRates["5m"], s.BurnRates["1h"])
+	}
+	if len(rep.Alerts) == 0 {
+		fmt.Fprintln(c.out, "No alerts firing.")
+	}
+	for _, a := range rep.Alerts {
+		fmt.Fprintf(c.out, "ALERT %s (%s burn): %.1fx the error budget, since %s\n", a.SLI, a.Rule, a.BurnRate, a.Since.Local().Format("15:04"))
+	}
+	return nil
+}
+
+func (c *cli) slo(args []string) error {
+	fs := flag.NewFlagSet("slo", flag.ContinueOnError)
+	fs.SetOutput(c.err)
+	avail := fs.Float64("availability", 99.5, "percent of requests that must succeed")
+	lat := fs.Duration("latency", 500*time.Millisecond, "latency threshold (one of 5ms 10ms 25ms 50ms 100ms 250ms 500ms 1s 2.5s 5s 10s)")
+	target := fs.Float64("latency-target", 99, "percent of requests that must answer within --latency")
+	def := fs.Bool("default", false, "go back to the platform's objectives")
+	pos, err := splitArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 {
+		return errors.New("usage: haven slo APP --availability 99.5 --latency 500ms --latency-target 99 | --default")
+	}
+	req := map[string]any{"availability": *avail / 100, "latency_ms": float64(*lat) / float64(time.Millisecond), "latency_target": *target / 100}
+	if *def {
+		req = map[string]any{"default": true}
+	}
+	body, _ := json.Marshal(req)
+	resp, err := c.request(http.MethodPost, "/v1/apps/"+pos[0]+"/slo", "application/json", strings.NewReader(string(body)))
+	if err != nil {
+		return c.unreachable(err)
+	}
+	var out struct {
+		SLO struct {
+			Availability  float64 `json:"availability"`
+			LatencyMS     float64 `json:"latency_ms"`
+			LatencyTarget float64 `json:"latency_target"`
+		} `json:"slo"`
+	}
+	if err := decode(resp, &out, http.StatusOK); err != nil {
+		return err
+	}
+	fmt.Fprintf(c.out, "%s: %.4g%% of requests succeed; %.4g%% answer within %g ms\n", pos[0], 100*out.SLO.Availability, 100*out.SLO.LatencyTarget, out.SLO.LatencyMS)
+	return nil
+}

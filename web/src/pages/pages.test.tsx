@@ -7,6 +7,7 @@ import { Sharing } from "./tabs/Sharing";
 import { Secrets } from "./tabs/Secrets";
 import { Audit } from "./tabs/Audit";
 import { Logs } from "./tabs/Logs";
+import { Metrics, niceMax } from "./tabs/Metrics";
 
 type Handler = (url: string, init?: RequestInit) => unknown;
 
@@ -143,5 +144,59 @@ describe("Secrets", () => {
     expect(name).toHaveValue("");
     expect(calls.find((c) => c.key.startsWith("POST"))!.body).toEqual({ set: { API_KEY: "sk-live-123456" }, unset: [] });
     expect(document.body.textContent).not.toContain("sk-live-123456");
+  });
+});
+
+describe("Metrics", () => {
+  const point = (t: string, requests: number, errors: number, p99?: number) => ({
+    t, requests, rps: requests / 60, errors, error_rate: requests ? errors / requests : 0, p99_ms: p99,
+  });
+  const report = (alerts: unknown[] = []) => ({
+    window: "1h0m0s", step: "1m0s",
+    points: [point("2026-12-21T17:00:00Z", 600, 0, 40), point("2026-12-21T17:01:00Z", 0, 0), point("2026-12-21T17:02:00Z", 600, 60, 900)],
+    totals: point("2026-12-21T17:00:00Z", 1200, 60, 800),
+    slo: { availability: 0.995, latency_ms: 500, latency_target: 0.99 },
+    slis: {
+      availability: { objective: 0.995, good: 1140, total: 1200, actual: 0.95, burn_rates: { "1h": 10 } },
+      latency: { objective: 0.99, good: 1200, total: 1200, actual: 1, burn_rates: { "1h": 0 } },
+    },
+    alerts, history: "kept in memory",
+  });
+
+  it("shows objectives as words, charts and a table, and alerts", async () => {
+    routeFetch({
+      "GET /api/v1/apps/shop/metrics?window=1h": () =>
+        report([{ app: "shop", sli: "availability", rule: "fast", since: "2026-12-21T17:02:00Z", burn_rate: 20 }]),
+    });
+    render(<Metrics app="shop" />);
+    expect(await screen.findByText("Missed")).toBeInTheDocument();
+    expect(screen.getByText("Met")).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("Too many requests are failing");
+    expect(screen.getByRole("alert")).toHaveTextContent("20.0×");
+    for (const t of ["Requests", "Failed requests", "Latency p99"]) {
+      expect(screen.getByRole("img", { name: new RegExp(t) })).toBeInTheDocument();
+    }
+    // The empty minute is a gap in the line, not a zero.
+    const path = document.querySelectorAll("path.series").item(2).getAttribute("d") ?? "";
+    expect(path.match(/M/g)?.length).toBe(2);
+    expect(screen.getAllByRole("row")).toHaveLength(4); // header + 3 points
+    // The lone points either side of the gap are drawn as dots.
+    expect(document.querySelectorAll("figure.chart").item(2).querySelectorAll("circle.marker")).toHaveLength(2);
+  });
+
+  it("switches the time range and explains an empty app", async () => {
+    const calls = routeFetch({
+      "GET /api/v1/apps/shop/metrics?window=1h": () => report(),
+      "GET /api/v1/apps/shop/metrics?window=6h": () => ({ ...report(), points: [], totals: point("2026-12-21T17:00:00Z", 0, 0) }),
+    });
+    render(<Metrics app="shop" />);
+    await screen.findByText("Missed");
+    await userEvent.click(screen.getByRole("button", { name: "Last 6h" }));
+    expect(await screen.findByText(/No requests in the last 6h/)).toBeInTheDocument();
+    expect(calls.map((c) => c.key)).toContain("GET /api/v1/apps/shop/metrics?window=6h");
+  });
+
+  it("rounds the top of the scale", () => {
+    expect([0, 0.004, 0.005, 7, 12, 480].map(niceMax)).toEqual([1, 0.005, 0.005, 10, 20, 500]);
   });
 });
