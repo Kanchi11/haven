@@ -51,7 +51,10 @@ type Config struct {
 	// placing or stopping anything.
 	SyncGrace     time.Duration
 	ScheduleEvery time.Duration
-	Log           *slog.Logger
+	// SleepAfter: apps with no requests for this long are scaled to zero
+	// until the next request (default 15 minutes; negative: never).
+	SleepAfter time.Duration
+	Log        *slog.Logger
 }
 
 func (c *Config) defaults() {
@@ -75,6 +78,9 @@ func (c *Config) defaults() {
 	}
 	if c.SyncGrace == 0 {
 		c.SyncGrace = 3 * time.Second
+	}
+	if c.SleepAfter == 0 {
+		c.SleepAfter = 15 * time.Minute
 	}
 	if c.ScheduleEvery == 0 {
 		c.ScheduleEvery = 500 * time.Millisecond
@@ -107,6 +113,9 @@ type Server struct {
 	stateChanged  chan struct{} // closed and replaced when placements or copy states change
 	syncedAt      time.Time
 	kickCh        chan struct{}
+	started       time.Time
+	lastActive    map[string]time.Time // app -> last request the routers reported
+	wakeStarted   map[string]time.Time // app -> when it was woken, until a copy answers
 
 	routesMu      sync.Mutex
 	epoch         string // random per start; versions restart at 0 with it
@@ -174,6 +183,7 @@ func New(cfg Config) (*Server, error) {
 		locks: map[string]*sync.Mutex{}, nodes: map[string]*node{}, placements: map[string]*placement{},
 		unschedulable: map[string]string{}, assignChanged: make(chan struct{}), stateChanged: make(chan struct{}),
 		syncedAt: time.Now().Add(cfg.SyncGrace), kickCh: make(chan struct{}, 1),
+		started: time.Now(), lastActive: map[string]time.Time{}, wakeStarted: map[string]time.Time{},
 		routesChanged: make(chan struct{}),
 		epoch:         newEpoch(),
 		ctx:           ctx, cancel: cancel,
@@ -234,8 +244,11 @@ func (s *Server) Host(app string) string { return app + "." + s.cfg.Domain }
 
 // URL is the address shown to users.
 func (s *Server) URL(app string) string {
-	if s.cfg.PublicPort == 80 {
+	switch s.cfg.PublicPort {
+	case 80:
 		return "http://" + s.Host(app)
+	case 443: // behind a TLS terminator
+		return "https://" + s.Host(app)
 	}
 	return fmt.Sprintf("http://%s:%d", s.Host(app), s.cfg.PublicPort)
 }
@@ -326,6 +339,7 @@ func (s *Server) deploy(app, id string) {
 		r.Plan, r.Artifact, r.Status = &plan, sha, store.Starting
 		a := st.Apps[app]
 		a.Pending = id
+		a.Asleep = false // a deploy wakes the app: its new release must start and be checked
 		copies, gen = a.Copies(), a.Gen
 		return nil
 	})
@@ -334,6 +348,7 @@ func (s *Server) deploy(app, id string) {
 		return
 	}
 	say("Artifact %s; starting %d %s on the nodes", sha[:12], copies, plural(copies, "copy", "copies"))
+	s.touch(app, time.Now())
 	s.kick()
 
 	err = s.waitRollout(app, id, gen, copies, s.cfg.BuildTimeout+s.cfg.StartTimeout)
@@ -348,6 +363,9 @@ func (s *Server) deploy(app, id string) {
 		s.fail(id, say, err)
 		return
 	}
+	// The log line goes first: clients read the status, then the log, and stop
+	// once the release is live, so the log must be complete by then.
+	say("Live at %s", s.URL(app))
 	// Swap: the new release becomes current; the scheduler retires the old
 	// copies, which keep serving until then.
 	err = s.store.Update(func(st *store.State) error {
@@ -366,7 +384,6 @@ func (s *Server) deploy(app, id string) {
 	}
 	s.kick()
 	s.publishRoutes()
-	say("Live at %s", s.URL(app))
 	s.auditf(app, "", "deploy.live", "release %s is live", id)
 	s.prune(app)
 }
@@ -436,17 +453,18 @@ func (s *Server) packArtifact(src string) (string, error) {
 func (s *Server) Restart(app string) error {
 	var current string
 	var gen, copies int
+	var asleep bool
 	err := s.store.Update(func(st *store.State) error {
 		a := st.Apps[app]
 		if a == nil {
 			return store.ErrNotFound
 		}
 		a.Gen++
-		current, gen, copies = a.Current, a.Gen, a.Copies()
+		current, gen, copies, asleep = a.Current, a.Gen, a.Copies(), a.Asleep
 		return nil
 	})
-	if err != nil || current == "" {
-		return err
+	if err != nil || current == "" || asleep {
+		return err // a sleeping app picks up the new configuration when it wakes
 	}
 	s.kick()
 	return s.waitRollout(app, current, gen, copies, s.cfg.StartTimeout+s.cfg.BuildTimeout)
@@ -585,6 +603,9 @@ type AppInfo struct {
 	Restarts      int            `json:"restarts"` // crashes of the copy that crashed most
 	Replicas      int            `json:"replicas"`
 	Unschedulable string         `json:"unschedulable,omitempty"`
+	Asleep        bool           `json:"asleep"`
+	SleepAfter    string         `json:"sleep_after"` // "15m0s", or "never"
+	LastActive    time.Time      `json:"last_active,omitzero"`
 	Instances     []InstanceInfo `json:"instances,omitempty"`
 	Releases      []ReleaseBrief `json:"releases,omitempty"`
 }
@@ -635,7 +656,9 @@ func (s *Server) App(name string) (AppInfo, error) {
 func (s *Server) info(st *store.State, name string, a *store.App, withReleases bool) AppInfo {
 	info := AppInfo{Name: name, URL: s.URL(name), Current: a.Current, Pending: a.Pending, Replicas: a.Copies(),
 		Instances: []InstanceInfo{}}
+	info.Asleep, info.SleepAfter = a.Asleep, sleepLabel(s.sleepAfter(a))
 	s.mu.Lock()
+	info.LastActive = s.lastActive[name]
 	info.Unschedulable = s.unschedulable[name]
 	for _, p := range s.placements {
 		if p.app != name {

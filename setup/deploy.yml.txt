@@ -1,0 +1,81 @@
+name: deploy
+
+# Builds a release for Arm Linux, uploads it to S3 and installs it on the AWS
+# instance through SSM. Runs after CI passes on main, or by hand. It does
+# nothing until the repository variables below exist, so it is safe to merge
+# before the AWS account is set up.
+#   AWS_DEPLOY_ROLE_ARN, HAVEN_RELEASES_BUCKET, HAVEN_INSTANCE_ID, AWS_REGION
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write  # to obtain short-lived AWS credentials; no stored keys
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: >-
+      vars.AWS_DEPLOY_ROLE_ARN != '' &&
+      (github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build
+        run: |
+          set -euo pipefail
+          SHA=$(git rev-parse HEAD)
+          echo "SHA=$SHA" >> "$GITHUB_ENV"
+          mkdir -p out/bin
+          for cmd in havend haven-agent router haven; do
+            CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath \
+              -ldflags "-X github.com/Kanchi11/haven/internal/version.Version=${SHA:0:12}" \
+              -o out/bin/$cmd ./cmd/$cmd
+          done
+          (cd web && npm ci && npm run build)
+          cp -r web/dist out/web
+          tar -czf "$SHA.tar.gz" -C out .
+          sha256sum "$SHA.tar.gz" | cut -d' ' -f1 > "$SHA.sha256"
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Upload
+        run: |
+          aws s3 cp --only-show-errors "$SHA.tar.gz" "s3://${{ vars.HAVEN_RELEASES_BUCKET }}/releases/$SHA.tar.gz"
+          aws s3 cp --only-show-errors "$SHA.sha256" "s3://${{ vars.HAVEN_RELEASES_BUCKET }}/releases/$SHA.sha256"
+
+      - name: Install on the instance
+        run: |
+          set -euo pipefail
+          id=$(aws ssm send-command --instance-ids "${{ vars.HAVEN_INSTANCE_ID }}" \
+            --document-name AWS-RunShellScript --comment "haven $SHA" \
+            --parameters "commands=[\"/opt/haven/deploy.sh $SHA\"]" \
+            --query Command.CommandId --output text)
+          aws ssm wait command-executed --command-id "$id" --instance-id "${{ vars.HAVEN_INSTANCE_ID }}" || true
+          aws ssm get-command-invocation --command-id "$id" --instance-id "${{ vars.HAVEN_INSTANCE_ID }}" \
+            --query '[Status, StandardOutputContent, StandardErrorContent]' --output text
+          test "$(aws ssm get-command-invocation --command-id "$id" --instance-id "${{ vars.HAVEN_INSTANCE_ID }}" --query Status --output text)" = Success

@@ -44,6 +44,11 @@ type App struct {
 	// Gen counts configuration changes (secrets): bumping it rolls every
 	// copy over to the new configuration.
 	Gen int `json:"gen,omitempty"`
+	// Asleep: scaled to zero after a quiet period; a request wakes it.
+	Asleep bool `json:"asleep,omitempty"`
+	// SleepAfter: seconds without requests before sleeping; 0 = the
+	// platform's default, -1 = never.
+	SleepAfter int `json:"sleep_after,omitempty"`
 }
 
 // Copies is Replicas, at least 1.

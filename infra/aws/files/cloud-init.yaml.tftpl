@@ -1,0 +1,162 @@
+#cloud-config
+# Prepares the instance; releases arrive later from CI (deploy.sh). Until the
+# first release, the Haven services wait (ConditionPathExists).
+package_update: true
+packages: [caddy, python3, python3-venv, python3-pip, nodejs, npm, curl, jq]
+
+users:
+  - name: haven
+    system: true
+    shell: /usr/sbin/nologin
+    homedir: /var/lib/haven
+
+write_files:
+  - path: /etc/haven/haven.env
+    permissions: "0644"
+    content: |
+      DOMAIN=${domain}
+      BUCKET=${bucket}
+      REGION=${region}
+      SLEEP_AFTER=${sleep_after}
+
+  - path: /opt/haven/deploy.sh
+    permissions: "0755"
+    content: ${jsonencode(deploy_sh)}
+
+  - path: /usr/local/sbin/haven-secrets
+    permissions: "0755"
+    content: |
+      #!/bin/bash
+      # Reads the Google sign-in client from Parameter Store (/haven/oidc-client-id
+      # and /haven/oidc-client-secret, created by hand so no secret is in Terraform
+      # state) into a file only the haven user can read.
+      set -euo pipefail
+      export PATH=/snap/bin:/usr/bin:/bin
+      source /etc/haven/haven.env
+      get() { aws ssm get-parameter --region "$REGION" --with-decryption --name "$1" --query Parameter.Value --output text; }
+      umask 077
+      {
+        echo "OIDC_CLIENT_ID=$(get /haven/oidc-client-id)"
+        echo "HAVEN_OIDC_CLIENT_SECRET=$(get /haven/oidc-client-secret)"
+      } > /etc/haven/router.env.new
+      chown haven:haven /etc/haven/router.env.new
+      mv /etc/haven/router.env.new /etc/haven/router.env
+
+  - path: /etc/systemd/system/haven-secrets.service
+    content: |
+      [Unit]
+      Description=Haven: fetch sign-in secrets
+      After=network-online.target snapd.service
+      Wants=network-online.target
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/local/sbin/haven-secrets
+      RemainAfterExit=yes
+      [Install]
+      WantedBy=multi-user.target
+
+  - path: /etc/systemd/system/havend.service
+    content: |
+      [Unit]
+      Description=Haven control plane
+      ConditionPathExists=/opt/haven/current/bin/havend
+      After=network-online.target
+      [Service]
+      User=haven
+      EnvironmentFile=/etc/haven/haven.env
+      ExecStart=/opt/haven/current/bin/havend --data /var/lib/haven/cp --domain $${DOMAIN} --public-port 443 --sleep-after $${SLEEP_AFTER}
+      Restart=always
+      RestartSec=2
+      NoNewPrivileges=yes
+      ProtectSystem=strict
+      ReadWritePaths=/var/lib/haven
+      PrivateTmp=yes
+      [Install]
+      WantedBy=multi-user.target
+
+  - path: /etc/systemd/system/haven-agent.service
+    content: |
+      [Unit]
+      Description=Haven node agent
+      ConditionPathExists=/opt/haven/current/bin/haven-agent
+      After=havend.service
+      [Service]
+      User=haven
+      Environment=HOME=/var/lib/haven
+      ExecStart=/opt/haven/current/bin/haven-agent --name node-1 --control-plane-data /var/lib/haven/cp --data /var/lib/haven/agent --capacity-mb 1400
+      Restart=always
+      RestartSec=2
+      NoNewPrivileges=yes
+      [Install]
+      WantedBy=multi-user.target
+
+  - path: /etc/systemd/system/haven-router.service
+    content: |
+      [Unit]
+      Description=Haven router
+      ConditionPathExists=/opt/haven/current/bin/router
+      After=havend.service haven-secrets.service
+      Wants=haven-secrets.service
+      [Service]
+      User=haven
+      EnvironmentFile=/etc/haven/haven.env
+      EnvironmentFile=-/etc/haven/router.env
+      ExecStart=/opt/haven/current/bin/router --listen 127.0.0.1:8080 --admin 127.0.0.1:8081 --control-plane http://127.0.0.1:8090 --data /var/lib/haven/cp --domain $${DOMAIN} --public-port 443 --https --trust-proxy --console-dir /opt/haven/current/web --oidc-issuer https://accounts.google.com --oidc-client-id $${OIDC_CLIENT_ID}
+      Restart=always
+      RestartSec=2
+      NoNewPrivileges=yes
+      ProtectSystem=strict
+      ReadOnlyPaths=/var/lib/haven
+      PrivateTmp=yes
+      [Install]
+      WantedBy=multi-user.target
+
+  - path: /etc/systemd/system/haven-backup.service
+    content: |
+      [Unit]
+      Description=Haven: back up the control plane to S3
+      ConditionPathExists=/opt/haven/current/bin/havend
+      [Service]
+      Type=oneshot
+      EnvironmentFile=/etc/haven/haven.env
+      Environment=PATH=/snap/bin:/usr/bin:/bin
+      ExecStart=/usr/bin/runuser -u haven -- /opt/haven/current/bin/havend backup -data /var/lib/haven/cp -out /var/lib/haven/backup.tgz
+      ExecStart=/bin/sh -c 'aws s3 cp --only-show-errors --region "$REGION" /var/lib/haven/backup.tgz "s3://$BUCKET/backups/haven-$(date -u +%%Y%%m%%dT%%H%%M%%SZ).tgz"'
+
+  - path: /etc/systemd/system/haven-backup.timer
+    content: |
+      [Unit]
+      Description=Haven: nightly backup
+      [Timer]
+      OnCalendar=*-*-* 04:17:00 UTC
+      RandomizedDelaySec=600
+      Persistent=true
+      [Install]
+      WantedBy=timers.target
+
+  - path: /etc/caddy/Caddyfile
+    content: |
+      # Caddy terminates TLS and obtains a certificate the first time each name
+      # is visited, but only for names the router confirms are Haven's.
+      {
+        email ${acme_email}
+        on_demand_tls {
+          ask http://127.0.0.1:8081/tls-allow
+        }
+      }
+      https:// {
+        tls {
+          on_demand
+        }
+        reverse_proxy 127.0.0.1:8080
+      }
+
+runcmd:
+  - snap install aws-cli --classic
+  - mkdir -p /opt/haven/releases /var/lib/haven
+  - chown -R haven:haven /var/lib/haven
+  - systemctl daemon-reload
+  - systemctl enable haven-secrets havend haven-agent haven-router
+  - systemctl enable --now haven-backup.timer
+  - systemctl start haven-secrets || true
+  - systemctl restart caddy

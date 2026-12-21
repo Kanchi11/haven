@@ -93,7 +93,8 @@ type Agent struct {
 	http *http.Client
 	ship *shipper
 
-	partitioned atomic.Bool // chaos drill: the network to the control plane is cut
+	partitioned atomic.Bool   // chaos drill: the network to the control plane is cut
+	beat        chan struct{} // an app changed state: report it now, not at the next tick
 
 	mu      sync.Mutex
 	insts   map[string]*instance
@@ -114,7 +115,8 @@ func New(cfg Config) (*Agent, error) {
 			return nil, err
 		}
 	}
-	a := &Agent{cfg: cfg, http: &http.Client{}, insts: map[string]*instance{}, builds: map[string]*sync.Mutex{}}
+	a := &Agent{cfg: cfg, http: &http.Client{}, insts: map[string]*instance{}, builds: map[string]*sync.Mutex{},
+		beat: make(chan struct{}, 1)}
 	a.ship = &shipper{a: a, max: 10_000}
 	a.reapOrphans()
 	return a, nil
@@ -226,6 +228,9 @@ func (a *Agent) heartbeatLoop(ctx context.Context) {
 	defer t.Stop()
 	failing := false
 	for {
+		// Logs first: once the control plane hears a copy is ready, a deploy can
+		// report "live", and its start-up lines should already be readable.
+		a.ship.flush(ctx)
 		hb := agentapi.Heartbeat{Addr: a.cfg.Addr, CapacityMB: a.cfg.CapacityMB, Instances: a.Status()}
 		cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		err := a.do(cctx, http.MethodPost, "/v1/nodes/"+a.cfg.Name+"/heartbeat", hb, &agentapi.HeartbeatReply{})
@@ -238,7 +243,17 @@ func (a *Agent) heartbeatLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
+		case <-a.beat: // a copy became ready, crashed or failed: tell the control plane at once
 		}
+	}
+}
+
+// nudge asks the heartbeat loop to report now. Changes that arrive while a
+// report is being sent are folded into the next one.
+func (a *Agent) nudge() {
+	select {
+	case a.beat <- struct{}{}:
+	default:
 	}
 }
 
@@ -292,7 +307,8 @@ func (a *Agent) apply(ctx context.Context, as agentapi.Assignments) {
 			continue
 		}
 		in := &instance{asg: asg, stop: make(chan struct{}), done: make(chan struct{}),
-			status: agentapi.InstanceStatus{ID: id, App: asg.App, Release: asg.Release, Gen: asg.Gen, State: agentapi.Building}}
+			status:  agentapi.InstanceStatus{ID: id, App: asg.App, Release: asg.Release, Gen: asg.Gen, State: agentapi.Building},
+			changed: a.nudge}
 		a.insts[id] = in
 		a.wg.Add(1)
 		go a.supervise(ctx, in)
@@ -333,9 +349,10 @@ type instance struct {
 	stop chan struct{}
 	done chan struct{}
 
-	mu     sync.Mutex
-	status agentapi.InstanceStatus
-	proc   runtime.Instance
+	mu      sync.Mutex
+	status  agentapi.InstanceStatus
+	proc    runtime.Instance
+	changed func() // reports a state change without waiting for the heartbeat tick
 }
 
 func (in *instance) snapshot() agentapi.InstanceStatus {
@@ -346,8 +363,11 @@ func (in *instance) snapshot() agentapi.InstanceStatus {
 
 func (in *instance) set(f func(*agentapi.InstanceStatus)) {
 	in.mu.Lock()
-	defer in.mu.Unlock()
 	f(&in.status)
+	in.mu.Unlock()
+	if in.changed != nil {
+		in.changed()
+	}
 }
 
 // backoff: 1 s doubling to 60 s, like Kubernetes' CrashLoopBackOff.
@@ -457,6 +477,7 @@ func (a *Agent) supervise(ctx context.Context, in *instance) {
 		in.proc = proc
 		in.status.State, in.status.Port, in.status.Error, in.status.Restarts = agentapi.Ready, port, "", crashes
 		in.mu.Unlock()
+		a.nudge()
 
 		select {
 		case <-in.stop:
@@ -616,6 +637,8 @@ type shipper struct {
 	a   *Agent
 	max int
 
+	sending sync.Mutex // one batch in flight at a time, so lines arrive in order
+
 	mu      sync.Mutex
 	buf     []agentapi.LogLine
 	dropped int
@@ -660,6 +683,8 @@ func (s *shipper) run(ctx context.Context) {
 }
 
 func (s *shipper) flush(ctx context.Context) {
+	s.sending.Lock()
+	defer s.sending.Unlock()
 	s.mu.Lock()
 	batch := agentapi.LogBatch{Lines: s.buf, Dropped: s.dropped}
 	s.buf, s.dropped = nil, 0

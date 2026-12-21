@@ -10,6 +10,9 @@ export type AppInfo = {
   restarts: number;
   replicas?: number;
   unschedulable?: string;
+  asleep?: boolean;
+  sleep_after?: string;
+  last_active?: string;
   instances?: InstanceInfo[];
   releases?: ReleaseBrief[];
 };

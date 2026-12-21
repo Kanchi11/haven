@@ -17,7 +17,11 @@ import (
 // counters across swaps when their address stays the same.
 type Pool struct {
 	targets []*Target
+	asleep  bool // scaled to zero: a request wakes the app
 }
+
+// Asleep reports whether the app is scaled to zero.
+func (p *Pool) Asleep() bool { return p.asleep && len(p.targets) == 0 }
 
 // Target is one running copy of an app.
 type Target struct {

@@ -11,6 +11,8 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
+	"github.com/Kanchi11/haven/internal/backup"
 	"log/slog"
 	"net"
 	"net/http"
@@ -26,18 +28,25 @@ import (
 
 func main() {
 	home, _ := os.UserHomeDir()
+	if len(os.Args) > 1 && (os.Args[1] == "backup" || os.Args[1] == "restore") {
+		os.Exit(backupCmd(os.Args[1], os.Args[2:], filepath.Join(home, ".haven")))
+	}
 	listen := flag.String("listen", "127.0.0.1:8090", "API address (M1 has no login: keep it on 127.0.0.1)")
 	data := flag.String("data", filepath.Join(home, ".haven"), "folder for state and app files")
 	domain := flag.String("domain", "localhost", "apps are served at <app>.<domain>")
 	publicPort := flag.Int("public-port", 8080, "the router's port, used in app URLs")
 	devLogin := flag.Bool("dev-login", false, "allow password-less sign-in from this machine (haven login --dev EMAIL)")
+	sleepAfter := flag.Duration("sleep-after", 15*time.Minute, "put apps to sleep after this long without requests (0: never)")
 	flag.Parse()
+	if *sleepAfter == 0 {
+		*sleepAfter = -1
+	}
 
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	if *devLogin {
 		log.Warn("dev login is on: anyone on this machine can sign in as anyone")
 	}
-	if err := run(*listen, controlplane.Config{DataDir: *data, Domain: *domain, PublicPort: *publicPort, DevLogin: *devLogin, Log: log}); err != nil {
+	if err := run(*listen, controlplane.Config{DataDir: *data, Domain: *domain, PublicPort: *publicPort, DevLogin: *devLogin, SleepAfter: *sleepAfter, Log: log}); err != nil {
 		log.Error("havend stopped", "err", err)
 		os.Exit(1)
 	}
@@ -75,4 +84,63 @@ func run(listen string, cfg controlplane.Config) error {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	return errors.Join(err, srv.Shutdown(shutdownCtx))
+}
+
+// backupCmd: havend backup [-data DIR] -out FILE (- for stdout), and
+// havend restore -in FILE -data NEW_DIR. A backup can be taken while havend
+// runs; a restore goes into an empty folder, then havend starts on it.
+func backupCmd(cmd string, args []string, defaultData string) int {
+	fs := flag.NewFlagSet("havend "+cmd, flag.ContinueOnError)
+	data := fs.String("data", defaultData, "the control plane's data folder")
+	out := fs.String("out", "", "backup: archive to write (- for standard output)")
+	in := fs.String("in", "", "restore: archive to read")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	switch cmd {
+	case "backup":
+		if *out == "" {
+			fmt.Fprintln(os.Stderr, "usage: havend backup [-data DIR] -out FILE")
+			return 2
+		}
+		w := os.Stdout
+		if *out != "-" {
+			f, err := os.OpenFile(*out+".tmp", os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return 1
+			}
+			defer f.Close()
+			w = f
+		}
+		m, err := backup.Create(*data, w)
+		if err == nil && *out != "-" {
+			if err = w.Sync(); err == nil {
+				err = os.Rename(*out+".tmp", *out)
+			}
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "backup failed:", err)
+			return 1
+		}
+		fmt.Fprintf(os.Stderr, "backed up %d files from %s\n", len(m.Files), *data)
+	case "restore":
+		if *in == "" {
+			fmt.Fprintln(os.Stderr, "usage: havend restore -in FILE -data NEW_DIR")
+			return 2
+		}
+		f, err := os.Open(*in)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		defer f.Close()
+		m, err := backup.Restore(f, *data)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "restore failed:", err)
+			return 1
+		}
+		fmt.Fprintf(os.Stderr, "restored %d files into %s (backup of %s)\n", len(m.Files), *data, m.Created.Format(time.RFC3339))
+	}
+	return 0
 }

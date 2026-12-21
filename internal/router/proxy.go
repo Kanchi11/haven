@@ -14,9 +14,18 @@ import (
 // copy when one fails. Unknown hosts get 404; an app with no answering copy
 // gets 502.
 type Handler struct {
-	table *Table
-	proxy *httputil.ReverseProxy
-	log   *slog.Logger
+	table    *Table
+	proxy    *httputil.ReverseProxy
+	log      *slog.Logger
+	activity *Activity
+	waker    *waker
+}
+
+// EnableSleep lets requests wake sleeping apps (holding each request up to
+// timeout while the app starts) and records activity for idle detection.
+func (h *Handler) EnableSleep(wake func(ctx context.Context, host string) error, timeout time.Duration, act *Activity) {
+	h.activity = act
+	h.waker = &waker{wake: wake, timeout: timeout, log: h.log, pending: map[string]time.Time{}}
 }
 
 // NewHandler returns an HTTP handler that routes by host using table.
@@ -53,6 +62,24 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		http.Error(w, "bad host", http.StatusBadRequest)
 		return
+	}
+	host, _ := normalizeHost(r.Host)
+	if h.activity != nil {
+		h.activity.Touch(host)
+	}
+	if len(pool.targets) == 0 { // asleep, or between copies
+		if h.waker == nil {
+			http.Error(w, "app is not running", http.StatusServiceUnavailable)
+			return
+		}
+		if pool, err = h.waker.await(r.Context(), h.table, host); err != nil {
+			if errors.Is(err, context.Canceled) {
+				return // the client gave up
+			}
+			w.Header().Set("Retry-After", "5")
+			http.Error(w, "the app is waking up; try again in a few seconds", http.StatusServiceUnavailable)
+			return
+		}
 	}
 	r = r.WithContext(context.WithValue(r.Context(), poolKey{}, pool))
 	h.proxy.ServeHTTP(w, r)

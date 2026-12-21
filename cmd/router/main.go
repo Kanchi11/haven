@@ -45,18 +45,19 @@ func main() {
 	publicPort := flag.Int("public-port", 0, "port in public URLs (default: the --listen port)")
 	https := flag.Bool("https", false, "public URLs use https (TLS terminated in front of the router)")
 	devLogin := flag.Bool("dev-login", false, "allow password-less sign-in (your own machine only)")
+	trustProxy := flag.Bool("trust-proxy", false, "a TLS proxy on this machine forwards requests: take client addresses from X-Forwarded-For")
 	issuer := flag.String("oidc-issuer", "", "OpenID Connect provider, e.g. https://accounts.google.com")
 	clientID := flag.String("oidc-client-id", "", "OAuth client ID from the provider")
 	consoleDir := flag.String("console-dir", "", "the built dashboard (web/dist), served at console.<domain>")
 	rate := flag.Float64("rate", 50, "requests per second each user may send to each app (0: no limit)")
 	burst := flag.Float64("burst", 100, "short bursts allowed above --rate")
 	var routes routeFlags
-	flag.Var(&routes, "route", "host=backend URL; repeatable (testing without a control plane; no login wall)")
+	flag.Var(&routes, "route", "host=backend[,backend...]; repeatable (testing without a control plane; no login wall)")
 	flag.Parse()
 
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	opts := options{listen: *listen, admin: *admin, controlPlane: *controlPlane, routes: routes, data: *data,
-		domain: *domain, publicPort: *publicPort, https: *https, devLogin: *devLogin,
+		domain: *domain, publicPort: *publicPort, https: *https, devLogin: *devLogin, trustProxy: *trustProxy,
 		issuer: *issuer, clientID: *clientID, clientSecret: os.Getenv("HAVEN_OIDC_CLIENT_SECRET"), consoleDir: *consoleDir, rate: *rate, burst: *burst}
 	if err := run(opts, log); err != nil {
 		log.Error("router stopped", "err", err)
@@ -68,6 +69,7 @@ type options struct {
 	listen, admin, controlPlane string
 	routes                      []string
 	data, domain                string
+	trustProxy                  bool
 	publicPort                  int
 	https, devLogin             bool
 	issuer, clientID            string
@@ -80,20 +82,26 @@ func run(o options, log *slog.Logger) error {
 	listen, admin, controlPlane, routes := o.listen, o.admin, o.controlPlane, o.routes
 	table := router.NewTable()
 	for _, r := range routes {
-		host, backend, ok := strings.Cut(r, "=")
+		host, backends, ok := strings.Cut(r, "=")
 		if !ok {
-			return fmt.Errorf("bad --route %q, want host=backend", r)
+			return fmt.Errorf("bad --route %q, want host=backend[,backend...]", r)
 		}
-		u, err := url.Parse(backend)
-		if err != nil {
-			return fmt.Errorf("bad backend in %q: %w", r, err)
+		var us []*url.URL
+		for _, b := range strings.Split(backends, ",") {
+			u, err := url.Parse(b)
+			if err != nil || u.Host == "" {
+				return fmt.Errorf("bad backend %q in %q", b, r)
+			}
+			us = append(us, u)
 		}
-		if err := table.Set(host, u); err != nil {
+		if err := table.Set(host, us...); err != nil {
 			return fmt.Errorf("route %q: %w", r, err)
 		}
 	}
 
-	var handler http.Handler = router.NewHandler(table, log)
+	proxyHandler := router.NewHandler(table, log)
+	var handler http.Handler = proxyHandler
+	activity := router.NewActivity()
 	var gate *router.Gate
 	var internalToken string
 	if controlPlane != "" {
@@ -111,7 +119,7 @@ func run(o options, log *slog.Logger) error {
 			_, p, _ := net.SplitHostPort(listen)
 			port, _ = strconv.Atoi(p)
 		}
-		gate = &router.Gate{Key: secrets.SessionKey, Domain: o.domain, Port: port, Scheme: scheme, DevLogin: o.devLogin, Log: log,
+		gate = &router.Gate{Key: secrets.SessionKey, Domain: o.domain, Port: port, Scheme: scheme, DevLogin: o.devLogin, TrustProxy: o.trustProxy, Log: log,
 			Access: &router.ControlPlane{URL: strings.TrimRight(controlPlane, "/"), Token: secrets.InternalToken}}
 		if o.issuer != "" {
 			redirect := fmt.Sprintf("%s://login.%s:%d/oidc/callback", scheme, o.domain, port)
@@ -134,6 +142,10 @@ func run(o options, log *slog.Logger) error {
 			gate.AppLimit = ratelimit.New(o.rate, max(o.burst, 1))
 		}
 		gate.LoginLimit = ratelimit.New(1, 20) // sign-in attempts per client address
+		// Sleeping apps wake on a request, after the gate has checked who is
+		// asking: strangers cannot wake (and run up the cost of) an app.
+		cp := gate.Access.(*router.ControlPlane)
+		proxyHandler.EnableSleep(cp.Wake, 30*time.Second, activity)
 		gate.Console = &router.Console{ControlPlane: cpURL, Token: secrets.InternalToken, Dir: o.consoleDir}
 		log.Info("console", "url", fmt.Sprintf("%s://console.%s:%d", scheme, o.domain, port), "files", o.consoleDir)
 		if gate.OIDC == nil && !o.devLogin {
@@ -153,6 +165,7 @@ func run(o options, log *slog.Logger) error {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		fmt.Fprintf(w, "ok %s routes=%d\n", version.Version, table.Len())
 	})
+	mux.HandleFunc("GET /tls-allow", router.TLSAsk(table, o.domain)) // for Caddy's on-demand TLS
 	adminSrv := &http.Server{Addr: admin, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 
 	errc := make(chan error, 2)
@@ -171,6 +184,7 @@ func run(o options, log *slog.Logger) error {
 	defer stop()
 	if controlPlane != "" {
 		go router.Watch(ctx, strings.TrimRight(controlPlane, "/"), internalToken, table, log, gate.ForgetAccess)
+		go router.ReportActivity(ctx, gate.Access.(*router.ControlPlane), activity, 5*time.Second, log)
 	}
 	select {
 	case err := <-errc:

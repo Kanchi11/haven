@@ -53,6 +53,7 @@ tr:last-child td { border-bottom: 0; }
 .badge-building, .badge-starting { color: var(--warn); }
 .badge-failed { color: var(--bad); }
 .badge-stopped, .badge-superseded { color: var(--muted); }
+.badge-asleep { color: var(--accent); }
 
 .app-head { display: flex; align-items: center; gap: 0.8rem; flex-wrap: wrap; }
 .app-head h1 { margin: 0; }

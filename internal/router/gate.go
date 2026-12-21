@@ -48,6 +48,11 @@ type Gate struct {
 	LoginLimit *ratelimit.Limiter
 	Log        *slog.Logger
 
+	// TrustProxy: a TLS terminator on this machine (Caddy) forwards every
+	// request, so the client's address is the last X-Forwarded-For entry,
+	// the one that proxy appended. Only requests from loopback are believed.
+	TrustProxy bool
+
 	nonces *auth.Nonces
 	cache  sync.Map // "email\x00app" -> cacheEntry
 	now    func() time.Time
@@ -123,7 +128,7 @@ func (g *Gate) Wrap(next http.Handler) http.Handler {
 		if host == g.loginHost() {
 			// Each sign-in attempt costs a token: slows guessing and floods.
 			if r.Method == http.MethodPost || r.URL.Path == "/oidc/callback" {
-				if !g.allow(w, g.LoginLimit, "ip\x00"+clientIP(r)) {
+				if !g.allow(w, g.LoginLimit, "ip\x00"+clientIP(r, g.TrustProxy)) {
 					return
 				}
 			}
@@ -194,10 +199,26 @@ func (g *Gate) allow(w http.ResponseWriter, l *ratelimit.Limiter, key string) bo
 // clientIP is the address the request came from. The router is the edge, so
 // it uses the connection's address, never a client-supplied header (a load
 // balancer in front would need its X-Forwarded-For trusted explicitly).
-func clientIP(r *http.Request) string {
+func clientIP(r *http.Request, trustProxy bool) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
-		return r.RemoteAddr
+		host = r.RemoteAddr
+	}
+	if !trustProxy {
+		return host
+	}
+	if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
+		return host // not from the local proxy: the header could be forged
+	}
+	// Earlier entries were written by the client and can say anything; the
+	// last one was appended by the proxy itself.
+	xff := r.Header.Values("X-Forwarded-For")
+	if len(xff) == 0 {
+		return host
+	}
+	parts := strings.Split(xff[len(xff)-1], ",")
+	if last := strings.TrimSpace(parts[len(parts)-1]); net.ParseIP(last) != nil {
+		return last
 	}
 	return host
 }

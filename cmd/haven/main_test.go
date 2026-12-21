@@ -303,3 +303,30 @@ func TestScaleAndNodes(t *testing.T) {
 		t.Errorf("bad scale: %d %s", code, errOut)
 	}
 }
+
+func TestSleepAndWake(t *testing.T) {
+	c, out, errOut := newCLI(t)
+	dir := filepath.Join(t.TempDir(), "nap")
+	os.Mkdir(dir, 0o755)
+	os.WriteFile(filepath.Join(dir, "index.html"), []byte("x"), 0o644)
+	if code := c.run([]string{"deploy", dir}); code != 0 {
+		t.Fatalf("deploy: %s", errOut)
+	}
+	out.Reset()
+	if code := c.run([]string{"sleep", "nap"}); code != 0 || !strings.Contains(out.String(), "is asleep") {
+		t.Fatalf("sleep: %d %s %s", code, out, errOut)
+	}
+	out.Reset()
+	c.run([]string{"apps"})
+	if !strings.Contains(out.String(), "asleep") {
+		t.Errorf("apps:\n%s", out)
+	}
+	out.Reset()
+	if code := c.run([]string{"sleep", "nap", "--after", "never"}); code != 0 || !strings.Contains(out.String(), "never") {
+		t.Errorf("never: %s %s", out, errOut)
+	}
+	out.Reset()
+	if code := c.run([]string{"wake", "nap"}); code != 0 || !strings.Contains(out.String(), "Waking nap") {
+		t.Errorf("wake: %s %s", out, errOut)
+	}
+}

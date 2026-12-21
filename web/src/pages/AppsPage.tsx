@@ -1,7 +1,7 @@
 import { Link } from "react-router";
 import { api } from "../api";
 import { useAsync } from "../hooks";
-import { Empty, ErrorNote, Loading, StatusBadge, safeHref } from "../components/ui";
+import { Empty, ErrorNote, Loading, StatusBadge, appState, safeHref } from "../components/ui";
 
 export function AppsPage() {
   const apps = useAsync("apps", () => api.apps());
@@ -33,7 +33,7 @@ export function AppsPage() {
                   <Link to={`/apps/${encodeURIComponent(a.name)}`}>{a.name}</Link>
                 </td>
                 <td>
-                  <StatusBadge status={a.running ? "running" : "stopped"} />
+                  <StatusBadge status={appState(a)} />
                 </td>
                 <td>{a.restarts}</td>
                 <td>

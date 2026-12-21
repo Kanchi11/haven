@@ -22,13 +22,27 @@ var ErrNoRoute = errors.New("router: no app for this host")
 // occasionally updates it, so reads take a shared lock and updates an
 // exclusive one.
 type Table struct {
-	mu     sync.RWMutex
-	routes map[string]*Pool
+	mu      sync.RWMutex
+	routes  map[string]*Pool
+	changed chan struct{} // closed and replaced on every update
 }
 
 // NewTable returns an empty routing table.
 func NewTable() *Table {
-	return &Table{routes: make(map[string]*Pool)}
+	return &Table{routes: make(map[string]*Pool), changed: make(chan struct{})}
+}
+
+// Changed returns a channel closed at the next update, so a request held
+// while its app wakes up notices the moment a copy is ready.
+func (t *Table) Changed() <-chan struct{} {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.changed
+}
+
+func (t *Table) notifyLocked() {
+	close(t.changed)
+	t.changed = make(chan struct{})
 }
 
 func validBackend(u *url.URL) error {
@@ -55,6 +69,7 @@ func (t *Table) Set(host string, backends ...*url.URL) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.routes[h] = NewPool(backends...)
+	t.notifyLocked()
 	return nil
 }
 
@@ -67,6 +82,7 @@ func (t *Table) Delete(host string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	delete(t.routes, h)
+	t.notifyLocked()
 }
 
 // Lookup returns the pool for host. The host may include a port, as in a
@@ -90,9 +106,21 @@ func (t *Table) Lookup(host string) (*Pool, error) {
 // in-flight count and ejection state. Invalid entries are skipped and
 // reported.
 func (t *Table) Replace(routes map[string][]*url.URL) error {
+	return t.ReplaceAll(routes, nil)
+}
+
+// ReplaceAll is Replace, plus the hosts of apps that are asleep: they keep a
+// route with no copies, so a request wakes the app instead of getting 404.
+func (t *Table) ReplaceAll(routes map[string][]*url.URL, asleep []string) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	next := make(map[string]*Pool, len(routes))
+	defer t.notifyLocked()
+	next := make(map[string]*Pool, len(routes)+len(asleep))
+	for _, host := range asleep {
+		if h, err := normalizeHost(host); err == nil {
+			next[h] = &Pool{asleep: true}
+		}
+	}
 	var errs []error
 	for host, backends := range routes {
 		h, err := normalizeHost(host)

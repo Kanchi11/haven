@@ -112,10 +112,13 @@ func (s *Server) Handler() http.Handler {
 		ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
 		defer cancel()
 		routes, v := s.WaitRoutes(ctx, r.URL.Query().Get("epoch"), after)
-		writeJSON(w, http.StatusOK, map[string]any{"epoch": s.Epoch(), "version": v, "routes": routes})
+		s.noteColdStarts(routes)
+		writeJSON(w, http.StatusOK, map[string]any{"epoch": s.Epoch(), "version": v, "routes": routes, "asleep": s.AsleepHosts()})
 	}))
 	mux.HandleFunc("GET /v1/check", s.internal(s.handleCheck))
 	mux.HandleFunc("POST /v1/tokens", s.internal(s.handleMintToken))
+	mux.HandleFunc("POST /v1/activity", s.internal(s.handleActivity))
+	mux.HandleFunc("POST /v1/wake", s.internal(s.handleWakeHost))
 	mux.HandleFunc("POST /v1/dev/token", s.handleDevToken)
 
 	// For node agents only.
@@ -130,6 +133,8 @@ func (s *Server) Handler() http.Handler {
 		writeJSON(w, http.StatusOK, map[string]any{"nodes": s.Nodes()})
 	}))
 	mux.HandleFunc("POST /v1/apps/{app}/scale", s.user(s.handleScale))
+	mux.HandleFunc("POST /v1/apps/{app}/sleep", s.user(s.handleSleep))
+	mux.HandleFunc("POST /v1/apps/{app}/wake", s.user(s.handleWake))
 	return mux
 }
 

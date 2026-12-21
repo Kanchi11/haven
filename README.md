@@ -2,7 +2,9 @@
 
 A cloud for small software: a safe home for the tools people build with coding agents. One command gives an app a URL, a login wall and a share button, so a team can use it as easily as a shared document. Every app is treated as untrusted code and runs isolated.
 
-> Status: **M5 in progress: many machines.** Apps run on node agents across machines, as several copies behind a load-balancing router; when a machine dies, its apps move, and in the test 400 requests during a machine's death all succeeded. Before it: a React and TypeScript console (M4); storage, encrypted secrets and a log store built from scratch (M3); a login wall with Google-Doc-style sharing (M2); one-command deploys with zero-downtime releases (M1). See the [milestones](docs/design.md#milestones).
+**What this project is.** A from-scratch platform in the style of Vercel, Cloud Run or Heroku, built to learn and demonstrate how such systems work underneath: a scheduler and failure detection across machines, a load-balancing reverse proxy, sign-in and permissions, encryption, a log store, scale to zero, a web console, and the tests and design records behind each. It does not try to replace those products. Where it aims to stand apart is safety for software that AI agents write and use (see the [roadmap](docs/design.md#milestones)). Every design choice is recorded with its reasons in [docs/adr](docs/adr), and the numbers quoted here were measured.
+
+> Status: **M5 in progress: many machines.** Apps run on node agents across machines, as several copies behind a load-balancing router; when a machine dies, its apps move, and in the test 400 requests during a machine's death all succeeded. Idle apps sleep and wake on the next request (a Flask app answers about 0.2 s after waking). Before it: a React and TypeScript console (M4); storage, encrypted secrets and a log store built from scratch (M3); a login wall with Google-Doc-style sharing (M2); one-command deploys with zero-downtime releases (M1). See the [milestones](docs/design.md#milestones).
 
 ## Try it
 
@@ -38,6 +40,7 @@ Open `http://notes.localhost:8080` in Chrome and sign in as `sam@example.com`: y
 | `haven secrets set APP NAME=VALUE`, `haven secrets APP` | encrypted secrets, given to the app as environment variables; values are write-only |
 | `haven audit APP` | who deployed, shared and changed what |
 | `haven scale APP N`, `haven nodes` | run N copies spread over the machines; list the machines |
+| `haven sleep APP [--after 30m\|--never]`, `haven wake APP` | put an app to sleep now, or set how long it may sit idle; wake it |
 | `haven apps`, `haven delete APP` | |
 
 **Add a machine:** in another terminal, `./bin/haven-agent --name node-2 --data /tmp/haven-node-2`. Then `haven scale notes 2` puts one copy on each; stop a machine with Ctrl-C and watch `haven nodes` and the console move its copy.
@@ -80,6 +83,7 @@ haven deploy ──upload──▶ havend (control plane)          router :8080
 - **Envelope encryption for secrets:** a data key per app, wrapped by a master key, AES-256-GCM bound to the app and name.
 - **The console is a backend-for-frontend at the edge** ([ADR 0006](docs/adr/0006-web-console.md)): the router forwards its API calls on behalf of the signed-in user, so no token reaches the browser. Strict Content-Security-Policy (no inline scripts, enforced by an end-to-end test), a CSRF header on every change, and untrusted data rendered only as text.
 - **Many machines** ([ADR 0007](docs/adr/0007-many-machines.md)): a node agent on each machine runs apps; a scheduler places copies (spread first, then best-fit bin packing); heartbeats and leases detect dead machines and move their apps; releases are artifacts named by their SHA-256; rollouts start new copies next to old ones. A restarted control plane adopts running apps instead of restarting them, and a restarted agent reaps whatever a crashed one left running.
+- **Scale to zero** ([ADR 0008](docs/adr/0008-scale-to-zero.md)): apps with no requests for 15 minutes sleep and free their memory. The next request is held at the router (after the login check, so strangers cannot wake anything) while one wake call starts a copy, then goes through.
 - **Load balancing and rate limits:** power-of-two-choices balancing, outlier ejection, retries only when they cannot repeat a side effect, and token-bucket limits per user and app.
 - **Uploads are untrusted:** archives are unpacked with path checks, no links, and size and file limits; `.env` files are never uploaded; apps get a short allow-list of environment variables.
 

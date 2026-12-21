@@ -43,6 +43,8 @@ Usage:
   haven audit APP                       who deployed, shared and changed what
   haven scale APP N                     run N copies, spread over the machines
   haven nodes                           the machines running apps
+  haven sleep APP [--after 30m|never]   sleep now, or set how long idle before sleeping
+  haven wake APP                        wake a sleeping app
   haven delete APP                      stop an app and delete it
   haven version                         print the version
 
@@ -126,6 +128,10 @@ func (c *cli) run(args []string) int {
 		err = c.scale(args[1:])
 	case "nodes":
 		err = c.nodes()
+	case "sleep":
+		err = c.sleep(args[1:])
+	case "wake":
+		err = c.wake(args[1:])
 	default:
 		fmt.Fprintf(c.err, "unknown command %q\n\n%s", args[0], usage)
 		return 2
@@ -275,7 +281,10 @@ func (c *cli) apps() error {
 	fmt.Fprintf(c.out, "%-20s %-8s %-9s %s\n", "APP", "STATE", "RESTARTS", "URL")
 	for _, a := range out.Apps {
 		state := "stopped"
-		if a.Running {
+		switch {
+		case a.Asleep:
+			state = "asleep"
+		case a.Running:
 			state = "running"
 		}
 		fmt.Fprintf(c.out, "%-20s %-8s %-9d %s\n", a.Name, state, a.Restarts, a.URL)

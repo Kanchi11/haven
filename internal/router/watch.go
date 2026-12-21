@@ -63,7 +63,7 @@ func Watch(ctx context.Context, controlPlane, token string, table *Table, log *s
 				}
 			}
 		}
-		if err := table.Replace(routes); err != nil {
+		if err := table.ReplaceAll(routes, next.Asleep); err != nil {
 			log.Warn("some routes were invalid", "err", err)
 		}
 		epoch, version = next.Epoch, next.Version
@@ -78,6 +78,7 @@ type routesResponse struct {
 	Epoch   string              `json:"epoch"`
 	Version uint64              `json:"version"`
 	Routes  map[string][]string `json:"routes"` // host -> running copies
+	Asleep  []string            `json:"asleep"` // hosts of apps scaled to zero
 }
 
 func fetchRoutes(ctx context.Context, client *http.Client, u, token string) (routesResponse, error) {

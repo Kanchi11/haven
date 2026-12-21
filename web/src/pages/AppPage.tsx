@@ -1,7 +1,7 @@
 import { Link, useParams } from "react-router";
 import { api } from "../api";
 import { useAsync } from "../hooks";
-import { ErrorNote, Loading, StatusBadge, safeHref } from "../components/ui";
+import { ErrorNote, Loading, StatusBadge, appState, safeHref } from "../components/ui";
 import { Overview } from "./tabs/Overview";
 import { Logs } from "./tabs/Logs";
 import { Sharing } from "./tabs/Sharing";
@@ -27,7 +27,7 @@ export function AppPage() {
       </p>
       <div className="app-head">
         <h1>{name}</h1>
-        {info.data && <StatusBadge status={info.data.running ? "running" : "stopped"} />}
+        {info.data && <StatusBadge status={appState(info.data)} />}
         {safeHref(info.data?.url) && (
           <a className="button" href={safeHref(info.data?.url)} target="_blank" rel="noopener noreferrer">
             Open app

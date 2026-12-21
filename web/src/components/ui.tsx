@@ -7,7 +7,13 @@ export function safeHref(url: string | undefined): string | undefined {
   return url && /^https?:\/\//i.test(url) ? url : undefined;
 }
 
-export function StatusBadge({ status }: { status: ReleaseStatus | "running" | "stopped" }) {
+export type AppState = "running" | "stopped" | "asleep";
+
+export function appState(a: { running: boolean; asleep?: boolean }): AppState {
+  return a.asleep ? "asleep" : a.running ? "running" : "stopped";
+}
+
+export function StatusBadge({ status }: { status: ReleaseStatus | AppState }) {
   return <span className={`badge badge-${status}`}>{status}</span>;
 }
 

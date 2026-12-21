@@ -226,9 +226,17 @@ func FreePort() (int, error) {
 func WaitReady(ctx context.Context, inst Instance) error {
 	client := &http.Client{Timeout: 2 * time.Second}
 	url := fmt.Sprintf("http://127.0.0.1:%d/", inst.Port())
-	tick := time.NewTicker(200 * time.Millisecond)
+	// Poll quickly at first: most apps answer within a few hundred milliseconds,
+	// and every poll interval adds to a cold start. Back off to 200 ms after 2 s.
+	start := time.Now()
+	tick := time.NewTicker(25 * time.Millisecond)
 	defer tick.Stop()
+	slowed := false
 	for {
+		if !slowed && time.Since(start) > 2*time.Second {
+			tick.Reset(200 * time.Millisecond)
+			slowed = true
+		}
 		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 		if resp, err := client.Do(req); err == nil {
 			resp.Body.Close()

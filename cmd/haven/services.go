@@ -280,3 +280,53 @@ func (c *cli) nodes() error {
 	}
 	return nil
 }
+
+func (c *cli) sleep(args []string) error {
+	fs := flag.NewFlagSet("sleep", flag.ContinueOnError)
+	fs.SetOutput(c.err)
+	after := fs.String("after", "", `how long without requests before sleeping, e.g. 30m, or "never" or "default"`)
+	pos, err := splitArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 {
+		return errors.New("usage: haven sleep APP [--after 30m|never|default]")
+	}
+	what := *after
+	if what == "" {
+		what = "now"
+	}
+	body, _ := json.Marshal(map[string]string{"after": what})
+	resp, err := c.request(http.MethodPost, "/v1/apps/"+pos[0]+"/sleep", "application/json", strings.NewReader(string(body)))
+	if err != nil {
+		return c.unreachable(err)
+	}
+	var info struct {
+		SleepAfter string `json:"sleep_after"`
+	}
+	if err := decode(resp, &info, http.StatusOK); err != nil {
+		return err
+	}
+	if what == "now" {
+		fmt.Fprintf(c.out, "%s is asleep; the next request wakes it\n", pos[0])
+	} else {
+		fmt.Fprintf(c.out, "%s sleeps after: %s without requests\n", pos[0], info.SleepAfter)
+	}
+	return nil
+}
+
+func (c *cli) wake(args []string) error {
+	if len(args) != 1 {
+		return errors.New("usage: haven wake APP")
+	}
+	resp, err := c.request(http.MethodPost, "/v1/apps/"+args[0]+"/wake", "application/json", strings.NewReader("{}"))
+	if err != nil {
+		return c.unreachable(err)
+	}
+	var out map[string]any
+	if err := decode(resp, &out, http.StatusOK); err != nil {
+		return err
+	}
+	fmt.Fprintf(c.out, "Waking %s\n", args[0])
+	return nil
+}

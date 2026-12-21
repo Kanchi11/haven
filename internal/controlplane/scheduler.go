@@ -67,6 +67,7 @@ func (s *Server) scheduleLoop() {
 	t := time.NewTicker(s.cfg.ScheduleEvery)
 	defer t.Stop()
 	for {
+		s.sleepIdle()
 		s.schedule()
 		select {
 		case <-s.ctx.Done():
@@ -82,6 +83,9 @@ func (s *Server) wants() map[string]want {
 	s.store.View(func(st *store.State) {
 		for name, a := range st.Apps {
 			w := want{app: name, copies: a.Copies(), gen: a.Gen}
+			if a.Asleep {
+				w.copies = 0 // scaled to zero until a request wakes it
+			}
 			if a.Current != "" {
 				w.releases = append(w.releases, a.Current)
 			}

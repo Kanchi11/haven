@@ -460,3 +460,37 @@ func TestRateLimits(t *testing.T) {
 		t.Fatal("sign-in attempts were not limited")
 	}
 }
+
+func authSign(key []byte, email, host string) string {
+	return auth.Sign(key, auth.Claims{Kind: auth.KindSession, Email: email, Audience: host, Expires: time.Now().Add(time.Hour).Unix()})
+}
+
+func TestClientIPBehindProxy(t *testing.T) {
+	req := func(remote string, xff ...string) *http.Request {
+		r := httptest.NewRequest(http.MethodGet, "/", nil)
+		r.RemoteAddr = remote
+		for _, v := range xff {
+			r.Header.Add("X-Forwarded-For", v)
+		}
+		return r
+	}
+	cases := []struct {
+		r     *http.Request
+		trust bool
+		want  string
+	}{
+		{req("203.0.113.9:5000", "1.2.3.4"), false, "203.0.113.9"},
+		{req("127.0.0.1:5000", "1.2.3.4"), false, "127.0.0.1"},
+		{req("127.0.0.1:5000", "6.6.6.6, 1.2.3.4"), true, "1.2.3.4"},   // client-written entry ignored
+		{req("127.0.0.1:5000", "6.6.6.6", "1.2.3.4"), true, "1.2.3.4"}, // separate headers too
+		{req("203.0.113.9:5000", "1.2.3.4"), true, "203.0.113.9"},      // not via the local proxy
+		{req("[::1]:5000", "2001:db8::7"), true, "2001:db8::7"},
+		{req("127.0.0.1:5000", "not-an-ip"), true, "127.0.0.1"},
+		{req("127.0.0.1:5000"), true, "127.0.0.1"},
+	}
+	for i, c := range cases {
+		if got := clientIP(c.r, c.trust); got != c.want {
+			t.Errorf("case %d: %q, want %q", i, got, c.want)
+		}
+	}
+}

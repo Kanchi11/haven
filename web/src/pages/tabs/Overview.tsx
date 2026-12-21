@@ -33,7 +33,9 @@ export function Overview({ info, onChange }: { info: AppInfo; onChange: () => vo
         <dt>Current release</dt>
         <dd>{info.current ?? "none yet"}</dd>
         <dt>Copies wanted</dt>
-        <dd>{info.replicas ?? 1}</dd>
+        <dd>{info.asleep ? "0 (asleep: the next request wakes it)" : (info.replicas ?? 1)}</dd>
+        <dt>Sleeps after</dt>
+        <dd>{info.sleep_after === "never" ? "never" : `${info.sleep_after ?? "15m0s"} without requests`}</dd>
         <dt>Restarts after crashes</dt>
         <dd>{info.restarts}</dd>
       </dl>

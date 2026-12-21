@@ -494,3 +494,12 @@ func TestPruneKeepsRecentReleases(t *testing.T) {
 		t.Fatal("current release folder deleted")
 	}
 }
+
+func TestAppURLs(t *testing.T) {
+	for port, want := range map[int]string{80: "http://notes.example.com", 443: "https://notes.example.com", 8080: "http://notes.example.com:8080"} {
+		s := &Server{cfg: Config{Domain: "example.com", PublicPort: port}}
+		if got := s.URL("notes"); got != want {
+			t.Errorf("port %d: %s, want %s", port, got, want)
+		}
+	}
+}
