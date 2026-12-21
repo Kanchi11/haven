@@ -16,9 +16,18 @@ import (
 // immutable once built; the table swaps whole pools. Targets keep their
 // counters across swaps when their address stays the same.
 type Pool struct {
-	targets []*Target
-	asleep  bool // scaled to zero: a request wakes the app
+	targets []*Target // the serving release's copies
+	asleep  bool      // scaled to zero: a request wakes the app
+
+	// A canary: copies of a new release that get canaryPercent of the
+	// requests while the control plane compares their errors with the
+	// serving release's.
+	canary        []*Target
+	canaryPercent int
 }
+
+// Canary returns the canary copies and their share of requests, in percent.
+func (p *Pool) Canary() ([]*Target, int) { return p.canary, p.canaryPercent }
 
 // Asleep reports whether the app is scaled to zero.
 func (p *Pool) Asleep() bool { return p.asleep && len(p.targets) == 0 }
@@ -57,21 +66,55 @@ func (p *Pool) Targets() []*Target { return p.targets }
 // to try a maybe-broken copy than to refuse every request). skip excludes a
 // target that just failed.
 func (p *Pool) Pick(skip *Target, now time.Time) *Target {
-	var healthy, rest []*Target
-	for _, t := range p.targets {
-		if t == skip {
-			continue
-		}
-		if t.ejectedUntil.Load() > now.UnixNano() {
-			rest = append(rest, t)
-		} else {
+	t, _ := p.choose(skip, now, rand.IntN(100))
+	return t
+}
+
+// choose is Pick with the canary split: when roll (0 to 99) is below the
+// canary's percentage the request goes to a canary copy. If the chosen group
+// has no healthy copy the other group serves it, so a canary that fails
+// outright does not fail requests. It reports whether the copy is a canary.
+func (p *Pool) choose(skip *Target, now time.Time, roll int) (*Target, bool) {
+	toCanary := len(p.canary) > 0 && roll < p.canaryPercent
+	first, second := p.targets, p.canary
+	if toCanary {
+		first, second = second, first
+	}
+	if t := pickHealthy(first, skip, now); t != nil {
+		return t, toCanary
+	}
+	if t := pickHealthy(second, skip, now); t != nil {
+		return t, !toCanary
+	}
+	// Panic mode: every copy is ejected.
+	if t := p2c(without(first, skip)); t != nil {
+		return t, toCanary
+	}
+	return p2c(without(second, skip)), !toCanary
+}
+
+func pickHealthy(ts []*Target, skip *Target, now time.Time) *Target {
+	var healthy []*Target
+	for _, t := range ts {
+		if t != skip && t.ejectedUntil.Load() <= now.UnixNano() {
 			healthy = append(healthy, t)
 		}
 	}
-	cands := healthy
-	if len(cands) == 0 {
-		cands = rest
+	return p2c(healthy)
+}
+
+func without(ts []*Target, skip *Target) []*Target {
+	out := make([]*Target, 0, len(ts))
+	for _, t := range ts {
+		if t != skip {
+			out = append(out, t)
+		}
 	}
+	return out
+}
+
+// p2c picks the less loaded of two random candidates.
+func p2c(cands []*Target) *Target {
 	switch len(cands) {
 	case 0:
 		return nil
@@ -124,6 +167,9 @@ type poolKey struct{}
 type balancingTransport struct {
 	base http.RoundTripper
 	now  func() time.Time
+	// record, if set, notes each request's outcome while the app has a
+	// canary, so the control plane can compare the two releases' errors.
+	record func(host string, canary, failed bool)
 }
 
 func (bt *balancingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -133,8 +179,15 @@ func (bt *balancingTransport) RoundTrip(req *http.Request) (*http.Response, erro
 	}
 	var last error
 	var tried *Target
+	canary := false
+	note := func(failed bool) {
+		if bt.record != nil && len(pool.canary) > 0 {
+			bt.record(req.Host, canary, failed)
+		}
+	}
 	for attempt := 0; attempt < 2; attempt++ {
-		t := pool.Pick(tried, bt.now())
+		var t *Target
+		t, canary = pool.choose(tried, bt.now(), rand.IntN(100))
 		if t == nil {
 			break
 		}
@@ -150,15 +203,18 @@ func (bt *balancingTransport) RoundTrip(req *http.Request) (*http.Response, erro
 				tried = t
 				continue
 			}
+			note(true)
 			return nil, err
 		}
 		t.succeed()
+		note(resp.StatusCode >= 500)
 		resp.Body = &doneBody{ReadCloser: resp.Body, done: func() { t.inflight.Add(-1) }}
 		return resp, nil
 	}
 	if last == nil {
 		last = errors.New("router: no running copy of this app")
 	}
+	note(true)
 	return nil, last
 }
 

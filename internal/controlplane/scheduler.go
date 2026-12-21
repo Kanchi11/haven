@@ -45,6 +45,10 @@ type want struct {
 	copies   int
 	gen      int
 	releases []string // [current] or [current, pending] or [pending]: each gets `copies` copies
+
+	// During a canary deploy the pending release runs canaryCopies copies
+	// and gets canaryPercent of the requests.
+	canaryPercent, canaryCopies int
 }
 
 // DefaultMemoryMB is reserved on a node for each app copy.
@@ -84,6 +88,10 @@ func (s *Server) wants() map[string]want {
 	s.store.View(func(st *store.State) {
 		for name, a := range st.Apps {
 			w := want{app: name, copies: a.Copies(), gen: a.Gen}
+			if a.Pending != "" && a.Current != "" && a.Pending != a.Current && a.CanaryPercent > 0 {
+				w.canaryPercent = a.CanaryPercent
+				w.canaryCopies = canaryCopies(w.copies, a.CanaryPercent)
+			}
 			if a.Asleep {
 				w.copies = 0 // scaled to zero until a request wakes it
 			}
@@ -146,9 +154,13 @@ func (s *Server) schedule() {
 	for _, name := range names {
 		w := wants[name]
 		delete(s.unschedulable, name)
-		for _, rel := range w.releases {
+		for i, rel := range w.releases {
+			copies := w.copies
+			if i > 0 && w.canaryCopies > 0 {
+				copies = w.canaryCopies // a canary runs only enough copies for its share
+			}
 			ps := s.placementsForLocked(name, rel, w.gen)
-			for len(ps) < w.copies {
+			for len(ps) < copies {
 				n := s.pickNodeLocked(name, DefaultMemoryMB)
 				if n == nil {
 					s.unschedulable[name] = "no node has room for another copy"
@@ -160,7 +172,7 @@ func (s *Server) schedule() {
 				ps = append(ps, p)
 				changed = true
 			}
-			for len(ps) > w.copies { // scale down: drop copies that are not ready first
+			for len(ps) > copies { // scale down: drop copies that are not ready first
 				sort.Slice(ps, func(i, j int) bool { return !s.readyLocked(ps[i]) && s.readyLocked(ps[j]) })
 				delete(s.placements, ps[0].id)
 				ps = ps[1:]
@@ -310,18 +322,32 @@ func (s *Server) waitRollout(app, release string, gen, copies int, timeout time.
 // and its version. Traffic goes to the serving release's ready copies; if
 // none is ready (it is being replaced or restarted), to any ready copy.
 func (s *Server) Routes() (map[string][]string, uint64) {
+	routes, _, v := s.RoutesWithCanaries()
+	return routes, v
+}
+
+// CanaryRoute is a new release's ready copies and their share of requests.
+type CanaryRoute struct {
+	URLs    []string `json:"urls"`
+	Percent int      `json:"percent"`
+}
+
+// RoutesWithCanaries is Routes plus, for apps trying a new release, that
+// release's copies and share of requests.
+func (s *Server) RoutesWithCanaries() (map[string][]string, map[string]CanaryRoute, uint64) {
 	s.routesMu.Lock()
 	v := s.routesVersion
 	s.routesMu.Unlock()
 	wants := s.wants()
 	routes := map[string][]string{}
+	canaries := map[string]CanaryRoute{}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for app, w := range wants {
 		if len(w.releases) == 0 {
 			continue
 		}
-		var preferred, any []string
+		var preferred, canary, any []string
 		for _, p := range s.placements {
 			if p.app != app || !s.readyLocked(p) {
 				continue
@@ -329,19 +355,27 @@ func (s *Server) Routes() (map[string][]string, uint64) {
 			n := s.nodes[p.node]
 			u := fmt.Sprintf("http://%s:%d", n.addr, n.statuses[p.id].Port)
 			any = append(any, u)
-			if p.release == w.releases[0] && p.gen == w.gen {
+			switch {
+			case p.gen != w.gen:
+			case p.release == w.releases[0]:
 				preferred = append(preferred, u)
+			case w.canaryPercent > 0 && len(w.releases) > 1 && p.release == w.releases[1]:
+				canary = append(canary, u)
 			}
 		}
 		if len(preferred) == 0 {
-			preferred = any
+			preferred, canary = any, nil
 		}
 		if len(preferred) > 0 {
 			sort.Strings(preferred)
 			routes[s.Host(app)] = preferred
 		}
+		if len(canary) > 0 {
+			sort.Strings(canary)
+			canaries[s.Host(app)] = CanaryRoute{URLs: canary, Percent: w.canaryPercent}
+		}
 	}
-	return routes, v
+	return routes, canaries, v
 }
 
 // ---- the node API

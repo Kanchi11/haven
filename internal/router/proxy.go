@@ -25,6 +25,9 @@ type Handler struct {
 // timeout while the app starts) and records activity for idle detection.
 func (h *Handler) EnableSleep(wake func(ctx context.Context, host string) error, timeout time.Duration, act *Activity) {
 	h.activity = act
+	if bt, ok := h.proxy.Transport.(*balancingTransport); ok && act != nil {
+		bt.record = act.Record // outcomes for canary comparisons
+	}
 	h.waker = &waker{wake: wake, timeout: timeout, log: h.log, pending: map[string]time.Time{}}
 }
 
@@ -39,7 +42,7 @@ func NewHandler(table *Table, log *slog.Logger) *Handler {
 	h.proxy = &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pool := pr.In.Context().Value(poolKey{}).(*Pool)
-			pr.SetURL(pool.targets[0].URL) // scheme and path; the transport picks the copy
+			pr.SetURL(pool.targets[0].URL) // scheme and path; the transport picks the copy (a pool always has targets here)
 			pr.SetXForwarded()
 			pr.Out.Host = pr.In.Host // apps see the hostname the user typed
 		},

@@ -81,7 +81,17 @@ func WatchEndpoints(ctx context.Context, cps *endpoints.List, token string, tabl
 				}
 			}
 		}
-		if err := table.ReplaceAll(routes, next.Asleep); err != nil {
+		canaries := map[string]Canary{}
+		for host, c := range next.Canary {
+			var bs []*url.URL
+			for _, raw := range c.URLs {
+				if b, err := url.Parse(raw); err == nil {
+					bs = append(bs, b)
+				}
+			}
+			canaries[host] = Canary{Backends: bs, Percent: c.Percent}
+		}
+		if err := table.ReplaceWithCanaries(routes, canaries, next.Asleep); err != nil {
 			log.Warn("some routes were invalid", "err", err)
 		}
 		epoch, version = next.Epoch, next.Version
@@ -97,6 +107,10 @@ type routesResponse struct {
 	Version uint64              `json:"version"`
 	Routes  map[string][]string `json:"routes"` // host -> running copies
 	Asleep  []string            `json:"asleep"` // hosts of apps scaled to zero
+	Canary  map[string]struct {
+		URLs    []string `json:"urls"`
+		Percent int      `json:"percent"`
+	} `json:"canary"` // host -> a new release being tried on a share of requests
 }
 
 func fetchRoutes(ctx context.Context, client *http.Client, u, token string) (routesResponse, error) {

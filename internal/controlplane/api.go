@@ -122,9 +122,11 @@ func (s *Server) Handler() http.Handler {
 		after, _ := strconv.ParseUint(r.URL.Query().Get("after"), 10, 64)
 		ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
 		defer cancel()
-		routes, v := s.WaitRoutes(ctx, r.URL.Query().Get("epoch"), after)
+		s.WaitRoutes(ctx, r.URL.Query().Get("epoch"), after)
+		routes, canaries, v := s.RoutesWithCanaries()
 		s.noteColdStarts(routes)
-		writeJSON(w, http.StatusOK, map[string]any{"epoch": s.Epoch(), "version": v, "routes": routes, "asleep": s.AsleepHosts()})
+		writeJSON(w, http.StatusOK, map[string]any{"epoch": s.Epoch(), "version": v, "routes": routes,
+			"canary": canaries, "asleep": s.AsleepHosts()})
 	}))
 	mux.HandleFunc("GET /v1/check", s.internal(s.handleCheck))
 	mux.HandleFunc("POST /v1/tokens", s.internal(s.handleMintToken))
@@ -146,6 +148,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/apps/{app}/scale", s.user(s.handleScale))
 	mux.HandleFunc("POST /v1/apps/{app}/sleep", s.user(s.handleSleep))
 	mux.HandleFunc("POST /v1/apps/{app}/autoscale", s.user(s.handleAutoscale))
+	mux.HandleFunc("POST /v1/apps/{app}/canary", s.user(s.handleCanary))
 	mux.HandleFunc("POST /v1/apps/{app}/wake", s.user(s.handleWake))
 	return mux
 }

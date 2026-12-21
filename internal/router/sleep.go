@@ -14,12 +14,73 @@ import (
 // Activity records which apps received requests, for the control plane to
 // put idle apps to sleep. Only the router sees traffic, so only it can say.
 type Activity struct {
-	mu   sync.Mutex
-	seen map[string]int // host -> requests since the last drain
+	mu       sync.Mutex
+	seen     map[string]int      // host -> requests since the last drain
+	outcomes map[string]*Outcome // host -> results while the app has a canary
+}
+
+// Outcome counts requests and failures (errors and 5xx answers) to an app's
+// serving release and to its canary.
+type Outcome struct {
+	StableRequests int `json:"stable_requests"`
+	StableErrors   int `json:"stable_errors"`
+	CanaryRequests int `json:"canary_requests"`
+	CanaryErrors   int `json:"canary_errors"`
+}
+
+func (o *Outcome) add(x Outcome) {
+	o.StableRequests += x.StableRequests
+	o.StableErrors += x.StableErrors
+	o.CanaryRequests += x.CanaryRequests
+	o.CanaryErrors += x.CanaryErrors
 }
 
 // NewActivity returns an empty record.
-func NewActivity() *Activity { return &Activity{seen: map[string]int{}} }
+func NewActivity() *Activity {
+	return &Activity{seen: map[string]int{}, outcomes: map[string]*Outcome{}}
+}
+
+// Record notes one request's result while host's app has a canary.
+func (a *Activity) Record(host string, canary, failed bool) {
+	h, err := normalizeHost(host)
+	if err != nil {
+		return
+	}
+	var x Outcome
+	f := 0
+	if failed {
+		f = 1
+	}
+	if canary {
+		x.CanaryRequests, x.CanaryErrors = 1, f
+	} else {
+		x.StableRequests, x.StableErrors = 1, f
+	}
+	a.addOutcome(h, x)
+}
+
+func (a *Activity) addOutcome(host string, x Outcome) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	o := a.outcomes[host]
+	if o == nil {
+		o = &Outcome{}
+		a.outcomes[host] = o
+	}
+	o.add(x)
+}
+
+// DrainOutcomes returns the outcomes recorded since the last drain.
+func (a *Activity) DrainOutcomes() map[string]Outcome {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	out := make(map[string]Outcome, len(a.outcomes))
+	for h, o := range a.outcomes {
+		out[h] = *o
+	}
+	a.outcomes = map[string]*Outcome{}
+	return out
+}
 
 // Touch notes a request to host.
 func (a *Activity) Touch(host string) { a.add(host, 1) }
@@ -60,15 +121,18 @@ func ReportActivity(ctx context.Context, cp *ControlPlane, a *Activity, every ti
 			return
 		case <-t.C:
 		}
-		counts := a.DrainCounts()
-		if len(counts) == 0 {
+		counts, outcomes := a.DrainCounts(), a.DrainOutcomes()
+		if len(counts) == 0 && len(outcomes) == 0 {
 			continue
 		}
 		cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		if err := cp.ReportCounts(cctx, counts); err != nil {
+		if err := cp.Report(cctx, counts, outcomes); err != nil {
 			log.Warn("reporting activity failed", "err", err)
 			for h, n := range counts { // try again next time
 				a.add(h, n)
+			}
+			for h, o := range outcomes {
+				a.addOutcome(h, o)
 			}
 		}
 		cancel()
@@ -87,11 +151,16 @@ func (c *ControlPlane) ReportActivity(ctx context.Context, hosts []string) error
 // ReportCounts tells the control plane how many requests each app had (for
 // sleeping and autoscaling).
 func (c *ControlPlane) ReportCounts(ctx context.Context, counts map[string]int) error {
+	return c.Report(ctx, counts, nil)
+}
+
+// Report sends request counts and, for apps with a canary, outcomes.
+func (c *ControlPlane) Report(ctx context.Context, counts map[string]int, outcomes map[string]Outcome) error {
 	hosts := make([]string, 0, len(counts))
 	for h := range counts {
 		hosts = append(hosts, h)
 	}
-	body, _ := json.Marshal(map[string]any{"hosts": hosts, "counts": counts})
+	body, _ := json.Marshal(map[string]any{"hosts": hosts, "counts": counts, "outcomes": outcomes})
 	var out map[string]any
 	return c.do(ctx, http.MethodPost, "/v1/activity", strings.NewReader(string(body)), &out)
 }

@@ -48,6 +48,9 @@ Usage:
   haven wake APP                        wake a sleeping app
   haven autoscale APP --min 1 --max 5 --target 50 | --off
                                         copies follow traffic (target: requests/s per copy)
+  haven canary APP [--steps 10,50] [--bake 60s] [--max-error-increase 0.05] | --off
+                                        try new releases on a share of traffic first;
+                                        roll back on their own if errors rise
   haven delete APP                      stop an app and delete it
   haven version                         print the version
 
@@ -138,6 +141,8 @@ func (c *cli) run(args []string) int {
 		err = c.wake(args[1:])
 	case "autoscale":
 		err = c.autoscale(args[1:])
+	case "canary":
+		err = c.canary(args[1:])
 	default:
 		fmt.Fprintf(c.err, "unknown command %q\n\n%s", args[0], usage)
 		return 2

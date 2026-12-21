@@ -45,12 +45,14 @@ type Config struct {
 	// Autoscaling: the request rate is measured over RateWindow; copies are
 	// removed only when no decision in the last StabilizeFor wanted them.
 	RateWindow, StabilizeFor, AutoscaleEvery time.Duration
-	Domain                                   string        // apps are served at <app>.<Domain>
-	PublicPort                               int           // the router's port, for URLs shown to users
-	BuildTimeout                             time.Duration // per build step
-	StartTimeout                             time.Duration // for a new instance to answer HTTP
-	KeepReleases                             int           // release folders kept per app, current included
-	DevLogin                                 bool          // allow password-less sign-in from this machine (development only)
+	// CanaryCheckEvery: how often a canary's error rate is judged (default 1s).
+	CanaryCheckEvery time.Duration
+	Domain           string        // apps are served at <app>.<Domain>
+	PublicPort       int           // the router's port, for URLs shown to users
+	BuildTimeout     time.Duration // per build step
+	StartTimeout     time.Duration // for a new instance to answer HTTP
+	KeepReleases     int           // release folders kept per app, current included
+	DevLogin         bool          // allow password-less sign-in from this machine (development only)
 	// LeaseTTL: a node that has not sent a heartbeat for this long is gone.
 	LeaseTTL time.Duration
 	// SyncGrace: after starting, wait this long to hear from nodes before
@@ -90,6 +92,9 @@ func (c *Config) defaults() {
 	}
 	if c.StabilizeFor == 0 {
 		c.StabilizeFor = time.Minute
+	}
+	if c.CanaryCheckEvery == 0 {
+		c.CanaryCheckEvery = time.Second
 	}
 	if c.AutoscaleEvery == 0 {
 		c.AutoscaleEvery = 5 * time.Second
@@ -134,6 +139,9 @@ type Server struct {
 	decisions     map[string][]decision // app -> autoscaling decisions in the stabilisation window
 	wakeStarted   map[string]time.Time  // app -> when it was woken, until a copy answers
 
+	canaryMu      sync.Mutex
+	canaryWindows map[string]*Outcome // app -> outcomes since its canary step began
+
 	routesMu      sync.Mutex
 	epoch         string // random per start; versions restart at 0 with it
 	routesVersion uint64
@@ -168,7 +176,7 @@ func New(cfg Config) (*Server, error) {
 			}
 		}
 		for _, a := range s.Apps {
-			a.Pending = ""
+			a.Pending, a.CanaryPercent = "", 0
 		}
 		return nil
 	})
@@ -205,6 +213,7 @@ func New(cfg Config) (*Server, error) {
 		unschedulable: map[string]string{}, assignChanged: make(chan struct{}), stateChanged: make(chan struct{}),
 		syncedAt: time.Now().Add(cfg.SyncGrace), kickCh: make(chan struct{}, 1),
 		started: time.Now(), lastActive: map[string]time.Time{}, traffic: map[string][]sample{}, decisions: map[string][]decision{}, wakeStarted: map[string]time.Time{},
+		canaryWindows: map[string]*Outcome{},
 		routesChanged: make(chan struct{}),
 		epoch:         newEpoch(),
 		ctx:           ctx, cancel: cancel,
@@ -356,11 +365,19 @@ func (s *Server) deploy(app, id string) {
 		return
 	}
 	var copies, gen int
+	var canary *store.Canary
 	err = s.store.Update(func(st *store.State) error {
 		r := st.Releases[id]
 		r.Plan, r.Artifact, r.Status = &plan, sha, store.Starting
 		a := st.Apps[app]
 		a.Pending = id
+		// A canary needs a release already serving to compare against; a
+		// sleeping app has no traffic to try it on.
+		if prev := st.Releases[a.Current]; a.Canary != nil && prev != nil && prev.Status == store.Live && !a.Asleep {
+			c := withDefaults(*a.Canary)
+			canary = &c
+			a.CanaryPercent = c.Steps[0]
+		}
 		a.Asleep = false // a deploy wakes the app: its new release must start and be checked
 		copies, gen = a.Copies(), a.Gen
 		return nil
@@ -369,19 +386,51 @@ func (s *Server) deploy(app, id string) {
 		s.fail(id, say, err)
 		return
 	}
-	say("Artifact %s; starting %d %s on the nodes", sha[:12], copies, plural(copies, "copy", "copies"))
+	undo := func() {
+		s.store.Update(func(st *store.State) error {
+			if a := st.Apps[app]; a != nil && a.Pending == id {
+				a.Pending, a.CanaryPercent = "", 0
+			}
+			return nil
+		})
+		s.kick() // the scheduler removes the new copies; the old release keeps serving
+		s.publishRoutes()
+	}
 	s.touch(app, time.Now())
+	if canary != nil {
+		say("Artifact %s; trying it on part of the traffic first", sha[:12])
+		s.kick()
+		if err := s.runCanary(app, id, gen, copies, *canary, say); err != nil {
+			undo()
+			say("Rolled back: the previous release keeps serving every request")
+			s.auditf(app, "", "deploy.rolled_back", "release %s: %v", id, err)
+			s.fail(id, say, fmt.Errorf("canary rolled back: %w", err))
+			return
+		}
+		say("Canary passed; starting %d %s", copies, plural(copies, "copy", "copies"))
+	} else {
+		say("Artifact %s; starting %d %s on the nodes", sha[:12], copies, plural(copies, "copy", "copies"))
+	}
+	if canary != nil {
+		// Full size now. While the remaining copies start, the serving
+		// release (still at full size) takes every request; the swap below
+		// then moves them all at once, as in an ordinary deploy.
+		err = s.store.Update(func(st *store.State) error {
+			st.Apps[app].CanaryPercent = 0
+			return nil
+		})
+		if err != nil {
+			undo()
+			s.fail(id, say, err)
+			return
+		}
+		s.publishRoutes()
+	}
 	s.kick()
 
 	err = s.waitRollout(app, id, gen, copies, s.cfg.BuildTimeout+s.cfg.StartTimeout)
 	if err != nil {
-		s.store.Update(func(st *store.State) error {
-			if a := st.Apps[app]; a != nil && a.Pending == id {
-				a.Pending = ""
-			}
-			return nil
-		})
-		s.kick() // the scheduler removes the failed copies; the old release keeps serving
+		undo()
 		s.fail(id, say, err)
 		return
 	}
@@ -395,7 +444,7 @@ func (s *Server) deploy(app, id string) {
 		if prev := st.Releases[a.Current]; prev != nil && prev.ID != id {
 			prev.Status = store.Superseded
 		}
-		a.Current, a.Pending = id, ""
+		a.Current, a.Pending, a.CanaryPercent = id, "", 0
 		rel := st.Releases[id]
 		rel.Status, rel.Finished = store.Live, time.Now()
 		return nil
@@ -681,7 +730,9 @@ type AppInfo struct {
 	SleepAfter    string           `json:"sleep_after"` // "15m0s", or "never"
 	LastActive    time.Time        `json:"last_active,omitzero"`
 	Autoscale     *store.Autoscale `json:"autoscale,omitempty"`
-	RequestRate   float64          `json:"request_rate"` // requests per second, over the rate window
+	Canary        *store.Canary    `json:"canary,omitempty"`
+	CanaryPercent int              `json:"canary_percent,omitempty"` // share of requests the pending release gets now
+	RequestRate   float64          `json:"request_rate"`             // requests per second, over the rate window
 	Instances     []InstanceInfo   `json:"instances,omitempty"`
 	Releases      []ReleaseBrief   `json:"releases,omitempty"`
 }
@@ -737,6 +788,7 @@ func (s *Server) info(st *store.State, name string, a *store.App, withReleases b
 	s.mu.Lock()
 	info.LastActive = s.lastActive[name]
 	info.Autoscale = a.Autoscale
+	info.Canary, info.CanaryPercent = a.Canary, a.CanaryPercent
 	info.Unschedulable = s.unschedulable[name]
 	for _, p := range s.placements {
 		if p.app != name {

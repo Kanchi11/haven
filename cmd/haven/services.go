@@ -367,3 +367,52 @@ func (c *cli) autoscale(args []string) error {
 	}
 	return nil
 }
+
+func (c *cli) canary(args []string) error {
+	fs := flag.NewFlagSet("canary", flag.ContinueOnError)
+	fs.SetOutput(c.err)
+	steps := fs.String("steps", "10,50", "percentages of requests the new release gets, in turn")
+	bake := fs.Duration("bake", time.Minute, "how long each step runs")
+	maxInc := fs.Float64("max-error-increase", 0.05, "roll back if the new release fails this much more often (0.05 = 5 points)")
+	minReq := fs.Int("min-requests", 20, "requests needed before judging the new release")
+	off := fs.Bool("off", false, "deploy new releases to everyone at once")
+	pos, err := splitArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 {
+		return errors.New("usage: haven canary APP [--steps 10,50] [--bake 60s] [--max-error-increase 0.05] | --off")
+	}
+	var pcts []int
+	for _, f := range strings.Split(*steps, ",") {
+		n, err := strconv.Atoi(strings.TrimSpace(strings.TrimSuffix(f, "%")))
+		if err != nil {
+			return fmt.Errorf("--steps: %q is not a percentage", f)
+		}
+		pcts = append(pcts, n)
+	}
+	if *bake < time.Second || *bake%time.Second != 0 {
+		return errors.New("--bake must be whole seconds, at least 1s")
+	}
+	req := map[string]any{"steps": pcts, "bake_seconds": int(*bake / time.Second),
+		"max_error_increase": *maxInc, "min_requests": *minReq}
+	if *off {
+		req = map[string]any{"off": true}
+	}
+	body, _ := json.Marshal(req)
+	resp, err := c.request(http.MethodPost, "/v1/apps/"+pos[0]+"/canary", "application/json", strings.NewReader(string(body)))
+	if err != nil {
+		return c.unreachable(err)
+	}
+	var info map[string]any
+	if err := decode(resp, &info, http.StatusOK); err != nil {
+		return err
+	}
+	if *off {
+		fmt.Fprintf(c.out, "%s: canary deploys off; new releases replace the old one at once\n", pos[0])
+	} else {
+		fmt.Fprintf(c.out, "%s: new releases get %v%% of requests in turn, %s each; rolled back if they fail %.3g points more often\n",
+			pos[0], pcts, *bake, 100**maxInc)
+	}
+	return nil
+}

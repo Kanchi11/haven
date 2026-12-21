@@ -52,6 +52,23 @@ type App struct {
 	// Autoscale, when set, makes the control plane choose Replicas from the
 	// request rate.
 	Autoscale *Autoscale `json:"autoscale,omitempty"`
+	// Canary, when set, makes deploys try a new release on a share of the
+	// requests first, rolling it back if its error rate rises.
+	Canary *Canary `json:"canary,omitempty"`
+	// CanaryPercent is the share of requests the Pending release gets now
+	// (0: none, or not a canary deploy).
+	CanaryPercent int `json:"canary_percent,omitempty"`
+}
+
+// Canary is how a new release is tried: for each step's percentage of the
+// requests in turn, it serves for BakeSeconds; the deploy rolls back if its
+// error rate exceeds the serving release's by more than MaxErrorIncrease
+// (0.05 = five percentage points), once at least MinRequests reached it.
+type Canary struct {
+	Steps            []int   `json:"steps"`
+	BakeSeconds      int     `json:"bake_seconds"`
+	MaxErrorIncrease float64 `json:"max_error_increase"`
+	MinRequests      int     `json:"min_requests"`
 }
 
 // Autoscale keeps between Min and Max copies, aiming for TargetRPS requests

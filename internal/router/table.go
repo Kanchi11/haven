@@ -112,6 +112,18 @@ func (t *Table) Replace(routes map[string][]*url.URL) error {
 // ReplaceAll is Replace, plus the hosts of apps that are asleep: they keep a
 // route with no copies, so a request wakes the app instead of getting 404.
 func (t *Table) ReplaceAll(routes map[string][]*url.URL, asleep []string) error {
+	return t.ReplaceWithCanaries(routes, nil, asleep)
+}
+
+// Canary is a new release's copies and the share of requests, in percent,
+// they get while it is being tried.
+type Canary struct {
+	Backends []*url.URL
+	Percent  int
+}
+
+// ReplaceWithCanaries is ReplaceAll, plus canary copies for some hosts.
+func (t *Table) ReplaceWithCanaries(routes map[string][]*url.URL, canaries map[string]Canary, asleep []string) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	defer t.notifyLocked()
@@ -130,20 +142,31 @@ func (t *Table) ReplaceAll(routes map[string][]*url.URL, asleep []string) error 
 		}
 		old := map[string]*Target{}
 		if p := t.routes[h]; p != nil {
-			for _, tg := range p.targets {
+			for _, tg := range append(p.targets, p.canary...) {
 				old[tg.URL.String()] = tg
 			}
 		}
-		pool := &Pool{}
-		for _, b := range backends {
-			if err := validBackend(b); err != nil {
-				errs = append(errs, fmt.Errorf("%q: %w", host, err))
-				continue
+		build := func(urls []*url.URL) []*Target {
+			var out []*Target
+			for _, b := range urls {
+				if err := validBackend(b); err != nil {
+					errs = append(errs, fmt.Errorf("%q: %w", host, err))
+					continue
+				}
+				if tg, ok := old[b.String()]; ok {
+					out = append(out, tg)
+				} else {
+					out = append(out, &Target{URL: b})
+				}
 			}
-			if tg, ok := old[b.String()]; ok {
-				pool.targets = append(pool.targets, tg)
-			} else {
-				pool.targets = append(pool.targets, &Target{URL: b})
+			return out
+		}
+		pool := &Pool{targets: build(backends)}
+		if c, ok := canaries[host]; ok && c.Percent > 0 {
+			pool.canary = build(c.Backends)
+			pool.canaryPercent = min(c.Percent, 100)
+			if len(pool.targets) == 0 { // nothing else to serve with
+				pool.targets, pool.canary = pool.canary, nil
 			}
 		}
 		if len(pool.targets) > 0 {
