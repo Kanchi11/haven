@@ -42,6 +42,12 @@ variable "budget_alerts_usd" {
   default     = [25, 50, 100]
 }
 
+variable "github_repo_ids" {
+  description = "The repository in GitHub's id form, owner@owner_id/name@repo_id, as its OIDC tokens name it."
+  type        = string
+  default     = "Kanchi11@30665819/haven@1499496205"
+}
+
 variable "github_repo" {
   description = "owner/name of the repository allowed to deploy, from its main branch only."
   type        = string

@@ -74,7 +74,13 @@ data "aws_iam_policy_document" "github_trust" {
     condition {
       test     = "StringEquals"
       variable = "token.actions.githubusercontent.com:sub"
-      values   = ["repo:${var.github_repo}:ref:refs/heads/main"]
+      # GitHub names the repository either by name or, in its newer form, by
+      # name plus the owner's and repository's permanent ids (which a
+      # repository later created under a reused name cannot have).
+      values = compact([
+        "repo:${var.github_repo}:ref:refs/heads/main",
+        var.github_repo_ids == "" ? "" : "repo:${var.github_repo_ids}:ref:refs/heads/main",
+      ])
     }
   }
 }

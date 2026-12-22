@@ -7,7 +7,7 @@ import (
 
 // TLSAsk answers the question a TLS terminator (Caddy's on-demand TLS) asks
 // before it obtains a certificate for a name: "is this name yours?". Only the
-// sign-in and console hosts and hosts of existing apps (awake or asleep) get a
+// sign-in, console and API hosts and hosts of existing apps (awake or asleep) get a
 // yes. Without this check, anyone pointing many names at the server could make
 // it request certificates for them, exhausting the certificate authority's
 // rate limits for the real names.
@@ -18,7 +18,7 @@ func TLSAsk(table *Table, domain string) http.HandlerFunc {
 		switch {
 		case name == "":
 			http.Error(w, "missing domain", http.StatusBadRequest)
-		case name == "login."+domain || name == "console."+domain:
+		case name == "login."+domain || name == "console."+domain || name == "api."+domain:
 			w.WriteHeader(http.StatusOK)
 		case !strings.HasSuffix(name, "."+domain) || strings.Count(strings.TrimSuffix(name, "."+domain), ".") > 0:
 			http.Error(w, "not a name under "+domain, http.StatusForbidden)

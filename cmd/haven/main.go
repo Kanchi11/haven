@@ -61,6 +61,8 @@ WHO is an email (sam@example.com), a whole domain (@example.com),
 anyone (every signed-in person), or a group (group:eng#member).
 
 Environment:
+  HAVEN_DOMAIN     a live Haven, such as 16-58-235-58.sslip.io: uses https://api.<domain>
+                   and https://login.<domain> (HAVEN_SERVER and HAVEN_LOGIN_URL override it)
   HAVEN_SERVER     control plane address (default http://127.0.0.1:8090)
   HAVEN_LOGIN_URL  sign-in page (default http://login.localhost:8080)
   HAVEN_TOKEN      use this API token instead of the saved one (for CI and agents)
@@ -81,20 +83,29 @@ type cli struct {
 }
 
 func main() {
-	server := os.Getenv("HAVEN_SERVER")
-	if server == "" {
-		server = "http://127.0.0.1:8090"
-	}
-	loginURL := os.Getenv("HAVEN_LOGIN_URL")
-	if loginURL == "" {
-		loginURL = "http://login.localhost:8080"
-	}
+	server, loginURL := addresses(os.Getenv)
 	cfg, _ := os.UserConfigDir()
 	c := &cli{out: os.Stdout, err: os.Stderr, server: strings.TrimRight(server, "/"),
 		loginURL: strings.TrimRight(loginURL, "/"), credPath: filepath.Join(cfg, "haven", "credentials.json"),
 		envToken: os.Getenv("HAVEN_TOKEN"), http: &http.Client{Timeout: 5 * time.Minute},
 		poll: 500 * time.Millisecond, openBrowser: openBrowser, loginWait: 5 * time.Minute}
 	os.Exit(c.run(os.Args[1:]))
+}
+
+// addresses works out where the control plane and the sign-in page are.
+func addresses(getenv func(string) string) (server, loginURL string) {
+	server, loginURL = "http://127.0.0.1:8090", "http://login.localhost:8080"
+	if d := strings.Trim(strings.TrimSpace(getenv("HAVEN_DOMAIN")), "./"); d != "" {
+		d = strings.TrimPrefix(strings.TrimPrefix(d, "https://"), "http://")
+		server, loginURL = "https://api."+d, "https://login."+d
+	}
+	if v := getenv("HAVEN_SERVER"); v != "" {
+		server = v
+	}
+	if v := getenv("HAVEN_LOGIN_URL"); v != "" {
+		loginURL = v
+	}
+	return server, loginURL
 }
 
 func (c *cli) run(args []string) int {

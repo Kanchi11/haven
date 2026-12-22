@@ -32,6 +32,7 @@ One small Arm instance (EC2 `t4g.small`) runs the control plane, one node agent 
 4. Put the printed `oidc_redirect_uri` in the sign-in application's redirect URI (GitLab: Applications, edit `Haven`).
 5. In the GitHub repository, Settings, Secrets and variables, Actions, Variables: set `AWS_DEPLOY_ROLE_ARN`, `HAVEN_RELEASES_BUCKET` and `HAVEN_INSTANCE_ID` from the Terraform outputs, and `AWS_REGION`. Then run the `deploy` workflow (Actions tab). Later pushes to `main` deploy after CI passes.
 6. Open the printed `console_url` and sign in.
+7. Deploy from your Mac: `export HAVEN_DOMAIN=<the printed domain>`, then `haven login` and `haven deploy path/to/app`. The CLI talks to `https://api.<domain>`, which accepts only your own API token and only the API's user routes; the internal routes for routers and node agents are not reachable from the internet.
 
 To remove everything: `terraform destroy` (same variables).
 

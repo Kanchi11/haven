@@ -42,6 +42,7 @@ type Gate struct {
 	OIDC     *auth.OIDC   // nil: no provider configured
 	DevLogin bool         // password-less sign-in form; development only
 	Console  http.Handler // the dashboard at console.<Domain>; nil: none
+	API      http.Handler // the API for programs at api.<Domain>; nil: none
 
 	// AppLimit caps each user's requests to each app; LoginLimit caps
 	// sign-in attempts per client address. nil: no limit.
@@ -134,6 +135,15 @@ func (g *Gate) Wrap(next http.Handler) http.Handler {
 				}
 			}
 			g.serveLogin(w, r)
+			return
+		}
+		if g.API != nil && host == "api."+g.Domain {
+			// Programs sign requests with their own token; there is no
+			// login wall here, only a limit per client address.
+			if !g.allow(w, g.AppLimit, "api\x00"+clientIP(r, g.TrustProxy)) {
+				return
+			}
+			g.API.ServeHTTP(w, r)
 			return
 		}
 		app, ok := strings.CutSuffix(host, "."+g.Domain)

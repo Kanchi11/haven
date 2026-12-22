@@ -150,6 +150,7 @@ func run(o options, log *slog.Logger) error {
 			gate.AppLimit = ratelimit.New(o.rate, max(o.burst, 1))
 		}
 		gate.LoginLimit = ratelimit.New(1, 20) // sign-in attempts per client address
+		gate.API = &router.API{ControlPlane: cpURL, Endpoints: cps, InternalToken: secrets.InternalToken}
 		// Sleeping apps wake on a request, after the gate has checked who is
 		// asking: strangers cannot wake (and run up the cost of) an app.
 		cp := gate.Access.(*router.ControlPlane)
