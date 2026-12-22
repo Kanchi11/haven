@@ -7,7 +7,7 @@ output "console_url" {
 }
 
 output "oidc_redirect_uri" {
-  description = "Add this as an authorized redirect URI of the Google OAuth client."
+  description = "Add this as the redirect URI of the sign-in application (GitLab, Google or another provider)."
   value       = "https://login.${local.domain}/oidc/callback"
 }
 

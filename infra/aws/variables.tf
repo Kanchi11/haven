@@ -10,6 +10,16 @@ variable "instance_type" {
   default     = "t4g.small"
 }
 
+variable "oidc_issuer" {
+  description = "OpenID Connect provider people sign in with: https://gitlab.com (free, no card), https://accounts.google.com, or any other."
+  type        = string
+  default     = "https://gitlab.com"
+  validation {
+    condition     = can(regex("^https://[^/]+", var.oidc_issuer))
+    error_message = "The issuer must be an https:// address."
+  }
+}
+
 variable "domain" {
   description = "Apps are served at <app>.<domain>. Leave empty to use <public-ip>.sslip.io, a free wildcard DNS name."
   type        = string

@@ -79,6 +79,7 @@ resource "aws_instance" "haven" {
     bucket      = local.bucket
     region      = var.region
     sleep_after = var.sleep_after
+    oidc_issuer = var.oidc_issuer
     deploy_sh   = file("${path.module}/files/deploy.sh")
   })
   # Changing the boot script must not replace the instance and lose its data.

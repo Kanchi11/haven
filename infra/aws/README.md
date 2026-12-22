@@ -18,10 +18,10 @@ One small Arm instance (EC2 `t4g.small`) runs the control plane, one node agent 
 ## Steps
 
 1. Create the AWS account (Free plan) and, in the console, a user or SSO login for yourself with MFA. Install the AWS CLI and Terraform on your Mac (`brew install awscli terraform`) and run `aws configure sso` or `aws configure`.
-2. Create a Google OAuth client (Google Cloud console, APIs & Services, Credentials, OAuth client ID, type Web application). Store it in Parameter Store, so no secret is in Terraform state:
+2. Create the sign-in application. The default is GitLab.com (free, no card): gitlab.com, avatar, **Edit profile**, **Applications**, **Add new application**; name `Haven`; redirect URI `https://example.com/oidc/callback` for now (step 4 replaces it); tick **Confidential** and the scopes **openid** and **email**; save. (Google or another OpenID Connect provider works too: pass `-var oidc_issuer=https://accounts.google.com`.) Store its ID and secret in Parameter Store, so no secret is in Terraform state:
    ```
-   aws ssm put-parameter --name /haven/oidc-client-id --type String --value CLIENT_ID
-   aws ssm put-parameter --name /haven/oidc-client-secret --type SecureString --value CLIENT_SECRET
+   aws ssm put-parameter --name /haven/oidc-client-id --type String --value APPLICATION_ID
+   aws ssm put-parameter --name /haven/oidc-client-secret --type SecureString --value SECRET
    ```
 3. Create everything:
    ```
@@ -29,9 +29,9 @@ One small Arm instance (EC2 `t4g.small`) runs the control plane, one node agent 
    terraform init
    terraform apply -var acme_email=you@example.com -var alert_email=you@example.com
    ```
-4. Add the printed `oidc_redirect_uri` to the Google OAuth client's authorized redirect URIs.
+4. Put the printed `oidc_redirect_uri` in the sign-in application's redirect URI (GitLab: Applications, edit `Haven`).
 5. In the GitHub repository, Settings, Secrets and variables, Actions, Variables: set `AWS_DEPLOY_ROLE_ARN`, `HAVEN_RELEASES_BUCKET` and `HAVEN_INSTANCE_ID` from the Terraform outputs, and `AWS_REGION`. Then run the `deploy` workflow (Actions tab). Later pushes to `main` deploy after CI passes.
-6. Open the printed `console_url` and sign in with Google.
+6. Open the printed `console_url` and sign in.
 
 To remove everything: `terraform destroy` (same variables).
 

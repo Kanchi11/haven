@@ -27,7 +27,7 @@ write_files:
     permissions: "0755"
     content: |
       #!/bin/bash
-      # Reads the Google sign-in client from Parameter Store (/haven/oidc-client-id
+      # Reads the sign-in client (GitLab, Google or another provider) from Parameter Store (/haven/oidc-client-id
       # and /haven/oidc-client-secret, created by hand so no secret is in Terraform
       # state) into a file only the haven user can read.
       set -euo pipefail
@@ -101,7 +101,7 @@ write_files:
       User=haven
       EnvironmentFile=/etc/haven/haven.env
       EnvironmentFile=-/etc/haven/router.env
-      ExecStart=/opt/haven/current/bin/router --listen 127.0.0.1:8080 --admin 127.0.0.1:8081 --control-plane http://127.0.0.1:8090 --data /var/lib/haven/cp --domain $${DOMAIN} --public-port 443 --https --trust-proxy --console-dir /opt/haven/current/web --oidc-issuer https://accounts.google.com --oidc-client-id $${OIDC_CLIENT_ID}
+      ExecStart=/opt/haven/current/bin/router --listen 127.0.0.1:8080 --admin 127.0.0.1:8081 --control-plane http://127.0.0.1:8090 --data /var/lib/haven/cp --domain $${DOMAIN} --public-port 443 --https --trust-proxy --console-dir /opt/haven/current/web --oidc-issuer ${oidc_issuer} --oidc-client-id $${OIDC_CLIENT_ID}
       Restart=always
       RestartSec=2
       NoNewPrivileges=yes
