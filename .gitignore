@@ -7,3 +7,10 @@ coverage.*
 .idea/
 .vscode/
 /vendor/
+
+# Terraform: local settings, state and plugins stay on this machine
+*.tfvars
+*.tfstate
+*.tfstate.*
+.terraform/
+*.tfplan
