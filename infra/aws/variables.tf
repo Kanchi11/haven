@@ -1,5 +1,5 @@
 variable "region" {
-  description = "AWS region."
+  description = "AWS region. Accounts on AWS's new experience may use only their home region: find it with aws configure get region."
   type        = string
   default     = "us-east-1"
 }

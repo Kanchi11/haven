@@ -4,7 +4,7 @@ A cloud for small software: a safe home for the tools people build with coding a
 
 **What this project is.** A from-scratch platform in the style of Vercel, Cloud Run or Heroku, built to learn and demonstrate how such systems work underneath: a scheduler and failure detection across machines, a load-balancing reverse proxy, sign-in and permissions, encryption, a log store, scale to zero, a web console, and the tests and design records behind each. It does not try to replace those products. Where it aims to stand apart is safety for software that AI agents write and use (see the [roadmap](docs/design.md#milestones)). Every design choice is recorded with its reasons in [docs/adr](docs/adr), and the numbers quoted here were measured.
 
-> Status: **M5 in progress: many machines.** Apps run on node agents across machines, as several copies behind a load-balancing router; when a machine dies, its apps move, and in the test 400 requests during a machine's death all succeeded. Idle apps sleep and wake on the next request (a Flask app answers about 0.2 s after waking). Before it: a React and TypeScript console (M4); storage, encrypted secrets and a log store built from scratch (M3); a login wall with Google-Doc-style sharing (M2); one-command deploys with zero-downtime releases (M1). See the [milestones](docs/design.md#milestones).
+> Status: **live on AWS since 22 December 2026, M5 done.** Haven runs on one small EC2 machine in us-east-2, set up by [Terraform](infra/aws), with HTTPS, GitLab sign-in and deploys from GitHub Actions; apps are deployed to it from a laptop with `haven deploy`. Under it: a Postgres store with leader election so a second control plane takes over in about 5 s (M5.4); request metrics, SLOs and burn-rate alerts (M5.5); autoscaling and canary deploys that roll back on their own (M5.6); load balancing across machines, failure detection and scale to zero (M5.1 to M5.3). Before it: a React and TypeScript console (M4); storage, encrypted secrets and a log store built from scratch (M3); a login wall with Google-Doc-style sharing (M2); one-command deploys with zero-downtime releases (M1). M6 has begun: every app now runs as its own user, in its own namespaces and private root, under memory and process limits, with no outgoing connections ([ADR 0014](docs/adr/0014-app-isolation.md)). See the [milestones](docs/design.md#milestones).
 
 ## Try it
 
@@ -51,20 +51,32 @@ Open `http://notes.localhost:8080` in Chrome and sign in as `sam@example.com`: y
 
 Every app gets `X-Haven-User` (who is signed in), `HAVEN_DATA_DIR` (a folder kept across redeploys) and `HAVEN_SQLITE_PATH` (a database file in it). See [examples/notes](examples/notes/app.py).
 
-### Sign in with Google instead of dev sign-in
+### Sign in with a real provider instead of dev sign-in
 
-1. In Google Cloud Console → APIs & Services → Credentials, create an **OAuth client ID** of type *Web application* (free), with redirect URI `http://login.localhost:8080/oidc/callback`.
+1. Create an OpenID Connect application with redirect URI `http://login.localhost:8080/oidc/callback` and the scopes `openid email`. On GitLab.com (free, no card): avatar → Edit profile → Access → Applications. Google, Microsoft and others work the same way.
 2. Run the router with the provider instead of `--dev-login`:
 
 ```bash
-export HAVEN_OIDC_CLIENT_SECRET=...   # from the console; never pass it as a flag
+export HAVEN_OIDC_CLIENT_SECRET=...   # from the provider; never pass it as a flag
 ./bin/havend &
 ./bin/router --control-plane http://127.0.0.1:8090 \
-  --oidc-issuer https://accounts.google.com --oidc-client-id YOUR_CLIENT_ID
+  --oidc-issuer https://gitlab.com --oidc-client-id YOUR_CLIENT_ID
 ./bin/haven login                     # opens your browser
 ```
 
 Any OpenID Connect provider works the same way.
+
+### Run it on AWS
+
+[infra/aws](infra/aws/README.md) puts Haven on one small EC2 machine with Terraform: HTTPS from Caddy, a hostname from sslip.io (no domain to buy), secrets in Parameter Store, nightly backups to S3, budget alerts, and a GitHub Actions deploy that assumes an AWS role trusted only for `main` (no AWS keys stored anywhere). Then, from a laptop:
+
+```bash
+export HAVEN_DOMAIN=<the printed domain>
+./bin/haven login                     # keep it running until you click Allow in the browser
+./bin/haven deploy --name notes examples/notes
+```
+
+The CLI reaches the control plane at `https://api.<domain>`, which accepts only a user's own API token and only the API's user routes.
 
 How an app is started is detected from its files, like buildpacks: `index.html` → static site; `requirements.txt` with a Flask or FastAPI app → a virtualenv and the app server; `package.json` → `npm ci` and `npm start`. A `Procfile` with a `web:` line overrides the guess. The app must listen on `$PORT`.
 
@@ -89,6 +101,12 @@ haven deploy ──upload──▶ havend (control plane)          router :8080
 - **Many machines** ([ADR 0007](docs/adr/0007-many-machines.md)): a node agent on each machine runs apps; a scheduler places copies (spread first, then best-fit bin packing); heartbeats and leases detect dead machines and move their apps; releases are artifacts named by their SHA-256; rollouts start new copies next to old ones. A restarted control plane adopts running apps instead of restarting them, and a restarted agent reaps whatever a crashed one left running.
 - **Scale to zero** ([ADR 0008](docs/adr/0008-scale-to-zero.md)): apps with no requests for 15 minutes sleep and free their memory. The next request is held at the router (after the login check, so strangers cannot wake anything) while one wake call starts a copy, then goes through.
 - **Load balancing and rate limits:** power-of-two-choices balancing, outlier ejection, retries only when they cannot repeat a side effect, and token-bucket limits per user and app.
+- **A Postgres store with leader election and fencing** ([ADR 0009](docs/adr/0009-postgres-and-leader-election.md)): state is one versioned document written by compare-and-swap; control planes hold a lease judged by Postgres's clock, and every write carries the lease's term, so a former leader that wakes up late cannot overwrite anything. Routers and agents take a list of control planes and move on when one is unreachable. Killing the leader during 200 requests/s: 4,000 of 4,000 succeeded.
+- **Autoscaling** ([ADR 0010](docs/adr/0010-autoscaling.md)): routers report request counts; copies follow the rate with a stabilization window so traffic bursts do not flap the count.
+- **Canary deploys** ([ADR 0011](docs/adr/0011-canary-deploys.md)): a new release gets 10%, then 50% of requests while its error rate is compared with the serving release's on the same traffic; worse by more than 5 points and it rolls back on its own. A release failing half its requests was rolled back within 6 s, with 34 failed requests out of 30,001.
+- **Metrics, SLOs and alerts** ([ADR 0012](docs/adr/0012-metrics-slos-and-alerts.md)): the router measures every request into latency histograms; the control plane keeps six hours per app, judges availability and latency objectives with multi-window burn-rate alerts (Google SRE workbook), and serves Prometheus metrics. Measuring cost no visible throughput.
+- **Backups with a tested restore:** a manifest of SHA-256 sums, and a restore drill in the tests and in the AWS runbook.
+- **Apps are isolated** ([ADR 0014](docs/adr/0014-app-isolation.md)): each app runs as its own Linux user, in its own process, mount, hostname and IPC namespaces, in a private root where Haven's data does not exist, with no_new_privs, cgroup v2 memory and process limits, and a firewall that lets it answer requests but open no connection. A deliberately malicious app could not read the master key, reach the cloud metadata address, or connect to the control plane.
 - **Uploads are untrusted:** archives are unpacked with path checks, no links, and size and file limits; `.env` files are never uploaded; apps get a short allow-list of environment variables.
 
 ## Layout
@@ -103,6 +121,12 @@ internal/controlplane/  API, deploy pipeline, scheduler, node API, route publish
 internal/detect/        works out how to build and start an app
 internal/agent/         node agent: runs assigned app copies, heartbeats, ships logs
 internal/agentapi/      messages between the control plane and agents
+internal/leader/        leader election on a Postgres lease, with fencing terms
+internal/endpoints/     lists of control planes; moving on when one is unreachable
+internal/metrics/       counters and latency histograms; Prometheus text format
+internal/backup/        backups and restores with a checksum manifest
+internal/loadtest/      open- and closed-loop load generator (cmd/haven-load)
+internal/pgtest/        a fresh Postgres database per test
 internal/archive/       packs uploads; unpacks them safely
 internal/auth/          signed sessions and codes, shared secrets, OpenID Connect client
 internal/authz/         Zanzibar-style permission engine
@@ -110,10 +134,12 @@ internal/ratelimit/     token-bucket rate limiter
 internal/logstore/      append-only log store (app logs and audit)
 internal/vault/         envelope encryption for secrets
 internal/runtime/       starts, health-checks and stops app processes
-internal/store/         state, saved atomically
-internal/router/        routing table, reverse proxy, route watch, login wall, console host
+internal/sandbox/       isolation: users, namespaces, private root, cgroups, firewall
+internal/store/         state: a file saved atomically, or Postgres with fenced writes
+internal/router/        routing table, reverse proxy, route watch, login wall, console and API hosts
 internal/version/       build version
-deploy/             container images
+deploy/             container images, and the agent's systemd unit shipped with each release
+infra/aws/          Terraform for running Haven on AWS, and its runbook
 docs/               design notes and architecture decision records
 ```
 
@@ -123,5 +149,5 @@ The design (architecture, security model, what is built from scratch and why, mi
 
 ## Development
 
-- `make check` runs formatting and vet; `make test` runs the tests; CI runs both, the race detector and an image build on every push.
+- `make check` runs formatting and vet; `make test` runs the tests; CI runs both, the race detector against a real Postgres, the console's tests in Chrome, Terraform and shell checks, and an image build on every push. A green build on `main` deploys to AWS.
 - Every milestone ends with tests, a short design note, and a recorded demo.

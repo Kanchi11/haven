@@ -2,7 +2,7 @@
 # Prepares the instance; releases arrive later from CI (deploy.sh). Until the
 # first release, the Haven services wait (ConditionPathExists).
 package_update: true
-packages: [caddy, python3, python3-venv, python3-pip, nodejs, npm, curl, jq]
+packages: [caddy, python3, python3-venv, python3-pip, nodejs, npm, curl, jq, nftables]
 
 users:
   - name: haven
@@ -81,9 +81,12 @@ write_files:
       ConditionPathExists=/opt/haven/current/bin/haven-agent
       After=havend.service
       [Service]
-      User=haven
+      # Root, like any container runtime: each app runs as its own user (ADR 0014).
+      # Releases replace this file with deploy/systemd/haven-agent.service.
+      User=root
       Environment=HOME=/var/lib/haven
-      ExecStart=/opt/haven/current/bin/haven-agent --name node-1 --control-plane-data /var/lib/haven/cp --data /var/lib/haven/agent --capacity-mb 1400
+      ExecStart=/opt/haven/current/bin/haven-agent --name node-1 --control-plane-data /var/lib/haven/cp --data /var/lib/haven/agent --capacity-mb 1400 --isolate --hide /etc/haven
+      Delegate=yes
       Restart=always
       RestartSec=2
       NoNewPrivileges=yes

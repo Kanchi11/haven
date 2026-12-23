@@ -38,6 +38,12 @@ jobs:
         run: go vet ./...
       - name: Test (race detector on)
         run: go test -race -count=1 ./...
+      - name: Sandbox tests (as root, cgroup v2)
+        # Isolation needs root: namespaces, cgroups and firewall rules. The
+        # runners have the same unified cgroup v2 hierarchy as production.
+        run: |
+          go test -c -o /tmp/sandbox.test ./internal/sandbox
+          sudo HAVEN_TEST_SANDBOX=1 /tmp/sandbox.test -test.v -test.count=1
       - name: Build
         run: go build ./...
 

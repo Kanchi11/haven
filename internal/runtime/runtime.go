@@ -1,10 +1,11 @@
 // Package runtime starts and stops app instances on this machine.
 //
-// M1 runs each app as an ordinary process in its own process group, so
-// stopping it also stops anything it spawned (gunicorn workers, npm's child
-// node). Static sites are served by a small file server inside the control
-// plane. M5 swaps the process driver for gVisor sandboxes behind the same
-// Instance interface; nothing above this package changes.
+// Each app runs as a process in its own process group, so stopping it also
+// stops anything it spawned (gunicorn workers, npm's child node). With a
+// sandbox (M6, Linux), that process is the sandbox's init: the app runs as
+// its own user, in its own namespaces and private root, under cgroup limits
+// and the firewall. Static sites are served by a small file server inside
+// the agent and run no app code. Nothing above this package changes.
 package runtime
 
 import (
@@ -20,6 +21,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/Kanchi11/haven/internal/sandbox"
 )
 
 // Instance is one running copy of an app.
@@ -40,6 +43,7 @@ type Spec struct {
 	Env     []string  // extra KEY=VALUE pairs
 	Log     io.Writer // stdout (and stderr, unless Stderr is set); nil discards
 	Stderr  io.Writer
+	Sandbox *sandbox.Config // nil: an ordinary process
 }
 
 // Start launches an instance. It does not wait for the app to be ready; use
@@ -80,18 +84,22 @@ type process struct {
 }
 
 func startProcess(spec Spec) (*process, error) {
-	cmd := exec.Command("/bin/sh", "-c", spec.Command)
-	cmd.Dir = spec.Dir
-	cmd.Env = Env(append([]string{fmt.Sprintf("PORT=%d", spec.Port)}, spec.Env...)...)
+	argv := []string{"/bin/sh", "-c", spec.Command}
+	env := append([]string{fmt.Sprintf("PORT=%d", spec.Port)}, spec.Env...)
+	cmd, err := command(spec.Sandbox, spec.Dir, argv, env)
+	if err != nil {
+		return nil, err
+	}
 	cmd.Stdout, cmd.Stderr = spec.Log, spec.Log
 	if spec.Stderr != nil {
 		cmd.Stderr = spec.Stderr
 	}
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true} // own process group
 	// If the main process exits while a child still holds its output open,
 	// stop waiting for that output after a moment.
 	cmd.WaitDelay = 500 * time.Millisecond
-	if err := cmd.Start(); err != nil {
+	err = cmd.Start()
+	sandbox.Release(cmd)
+	if err != nil {
 		return nil, fmt.Errorf("runtime: start: %w", err)
 	}
 	p := &process{cmd: cmd, port: spec.Port, done: make(chan struct{})}
@@ -252,17 +260,44 @@ func WaitReady(ctx context.Context, inst Instance) error {
 	}
 }
 
+// command builds the command for argv in dir: an ordinary process in its
+// own group, or the sandbox's init.
+func command(sb *sandbox.Config, dir string, argv, extra []string) (*exec.Cmd, error) {
+	if sb == nil {
+		cmd := exec.Command(argv[0], argv[1:]...)
+		cmd.Dir = dir
+		cmd.Env = Env(extra...)
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		return cmd, nil
+	}
+	// Inside, the agent's own HOME and TMPDIR do not exist.
+	env := []string{"PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/tmp", "TMPDIR=/tmp", "LANG=C.UTF-8", "USER=" + sb.Hostname,
+		"PYTHONUNBUFFERED=1", "PIP_NO_INPUT=1", "npm_config_update_notifier=false"}
+	return sandbox.Command(*sb, dir, argv, append(env, extra...))
+}
+
 // Run runs one build step (argv) in dir, writing output to log. The step and
 // everything it spawned are killed if ctx ends.
 func Run(ctx context.Context, dir string, argv []string, log io.Writer) error {
-	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
-	cmd.Dir = dir
-	cmd.Env = Env()
+	return RunIn(ctx, nil, dir, argv, log)
+}
+
+// RunIn is Run inside a sandbox (nil: none).
+func RunIn(ctx context.Context, sb *sandbox.Config, dir string, argv []string, log io.Writer) error {
+	cmd, err := command(sb, dir, argv, nil)
+	if err != nil {
+		return err
+	}
 	cmd.Stdout, cmd.Stderr = log, log
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.WaitDelay = 5 * time.Second
-	if err := cmd.Run(); err != nil {
+	err = cmd.Start()
+	sandbox.Release(cmd)
+	if err != nil {
+		return fmt.Errorf("%s: %w", strings.Join(argv, " "), err)
+	}
+	stop := context.AfterFunc(ctx, func() { syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) })
+	defer stop()
+	if err := cmd.Wait(); err != nil {
 		if ctx.Err() != nil {
 			return fmt.Errorf("%s: timed out", strings.Join(argv, " "))
 		}

@@ -16,5 +16,7 @@ Each significant decision gets a short record: the context, the options consider
 | [0010](0010-autoscaling.md) | Autoscaling on request rate | accepted |
 | [0011](0011-canary-deploys.md) | Canary deploys with automatic rollback | accepted |
 | [0012](0012-metrics-slos-and-alerts.md) | Request metrics, SLOs and burn-rate alerts | accepted |
+| [0013](0013-running-on-aws.md) | Running Haven on AWS | accepted |
+| [0014](0014-app-isolation.md) | Isolating untrusted apps | accepted |
 
 Template: copy `0001`, keep the headings (Context, Options, Decision, Consequences).

@@ -55,6 +55,10 @@ jobs:
           done
           (cd web && npm ci && npm run build)
           cp -r web/dist out/web
+          # The server's install script and the agent's service file ship
+          # with each release, so changes to them deploy like code.
+          cp infra/aws/files/deploy.sh out/deploy.sh
+          cp -r deploy/systemd out/systemd
           tar -czf "$SHA.tar.gz" -C out .
           sha256sum "$SHA.tar.gz" | cut -d' ' -f1 > "$SHA.sha256"
 

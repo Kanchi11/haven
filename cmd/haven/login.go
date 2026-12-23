@@ -135,6 +135,7 @@ func (c *cli) browserLogin() (string, string, error) {
 
 	u := fmt.Sprintf("%s/cli?%s", c.loginURL, url.Values{"port": {fmt.Sprint(port)}, "state": {state}}.Encode())
 	fmt.Fprintf(c.out, "Opening your browser to sign in. If it does not open, visit:\n  %s\n", u)
+	fmt.Fprintf(c.out, "Waiting for you to click Allow in the browser (up to %s). Keep this command running:\nyour token comes back to it, not to the screen.\n", c.loginWait.Round(time.Minute))
 	if err := c.openBrowser(u); err != nil {
 		fmt.Fprintln(c.out, "(could not open a browser automatically)")
 	}
@@ -144,7 +145,7 @@ func (c *cli) browserLogin() (string, string, error) {
 	case r := <-got:
 		return r.token, r.email, nil
 	case <-ctx.Done():
-		return "", "", errors.New("timed out waiting for the browser sign-in")
+		return "", "", errors.New("timed out waiting for the browser sign-in: run haven login again, then click Allow in the browser while it waits")
 	}
 }
 

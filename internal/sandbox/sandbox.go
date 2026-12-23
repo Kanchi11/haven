@@ -1,0 +1,343 @@
+//go:build linux
+
+// Package sandbox runs untrusted app code isolated on a Linux machine, with
+// the same kernel features container runtimes use, written out so each one
+// is visible (M6):
+//
+//   - its own Linux user per app, so it cannot read Haven's files or
+//     another app's;
+//   - namespaces: its own process tree (it sees only itself), its own
+//     mounts, hostname and IPC;
+//   - a private root filesystem: system folders read-only, the app's own
+//     folders read-write, a private /tmp and /dev, and nothing else (the
+//     control plane's data, /etc/haven and other apps do not exist inside);
+//   - no_new_privs, so no setuid program can raise its privileges;
+//   - cgroup v2 limits on memory, processes and CPU, where available;
+//   - firewall rules by user (firewall.go): a running app opens no outgoing
+//     connection at all; a build may reach the internet but never the cloud
+//     metadata address or a private network.
+//
+// The agent (root) starts /proc/self/exe as "haven-sandbox-init" in new
+// namespaces. That init builds the root, drops to the app's user, starts the
+// app as its child, passes on stop signals and reaps orphans, which is what
+// tini or Docker's --init do for PID 1.
+package sandbox
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	goruntime "runtime"
+	"strings"
+	"syscall"
+)
+
+// InitName is argv[0] of the init process.
+const InitName = "haven-sandbox-init"
+
+const specEnv = "HAVEN_SANDBOX_SPEC"
+
+// Config says how to isolate one process.
+type Config struct {
+	UID, GID int
+	Hostname string
+	// Writable folders, mounted read-write at the same path inside (so
+	// paths baked in at build time, such as a virtualenv's, still work).
+	Writable []string
+	// ReadOnly folders, mounted read-only at the same path (a running
+	// app's own code: it cannot change itself).
+	ReadOnly []string
+	// Hide is mounted over with an empty read-only folder, in case it lies
+	// under a system folder that is visible (/etc/haven).
+	Hide []string
+	// RootBase is an existing, empty folder where the private root is
+	// assembled (inside the new mount namespace, so the host never sees it).
+	RootBase string
+	// Cgroup, if set, is a cgroup v2 folder the process starts in.
+	Cgroup string
+}
+
+type spec struct {
+	Config
+	Dir  string
+	Argv []string
+	Env  []string
+}
+
+// systemDirs are visible read-only; anything missing on this machine is
+// skipped. /bin, /lib and /sbin are often links into /usr, and are kept as
+// links.
+var systemDirs = []string{"/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/etc", "/run/systemd/resolve"}
+
+// Command returns a command that runs argv in dir, isolated by cfg. Its
+// process is the sandbox's init; signal its process group to stop the app.
+func Command(cfg Config, dir string, argv []string, env []string) (*exec.Cmd, error) {
+	if cfg.UID <= 0 || cfg.GID <= 0 {
+		return nil, errors.New("sandbox: refusing to run apps as root")
+	}
+	if cfg.RootBase == "" {
+		return nil, errors.New("sandbox: no RootBase")
+	}
+	sp, err := json.Marshal(spec{Config: cfg, Dir: dir, Argv: argv, Env: env})
+	if err != nil {
+		return nil, err
+	}
+	self, err := os.Executable()
+	if err != nil {
+		return nil, err
+	}
+	cmd := &exec.Cmd{Path: self, Args: []string{InitName}, Env: []string{specEnv + "=" + string(sp)}}
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Cloneflags: syscall.CLONE_NEWPID | syscall.CLONE_NEWNS | syscall.CLONE_NEWUTS | syscall.CLONE_NEWIPC,
+		Setpgid:    true,
+		// Not Pdeathsig: in Go it fires when the starting thread exits,
+		// which can happen at any time. A restarted agent reaps what an
+		// old one left running instead.
+	}
+	if cfg.Cgroup != "" {
+		fd, err := syscall.Open(cfg.Cgroup, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+		if err != nil {
+			return nil, fmt.Errorf("sandbox: cgroup: %w", err)
+		}
+		cmd.SysProcAttr.UseCgroupFD, cmd.SysProcAttr.CgroupFD = true, fd // closed by Release
+	}
+	return cmd, nil
+}
+
+// Release frees what Command opened for cmd, once it has started (or failed to).
+func Release(cmd *exec.Cmd) {
+	if a := cmd.SysProcAttr; a != nil && a.UseCgroupFD {
+		syscall.Close(a.CgroupFD)
+		a.UseCgroupFD = false
+	}
+}
+
+// MaybeInit runs the sandbox init when this process was started as one, and
+// never returns then. Programs that start sandboxes call it first thing in
+// main (and tests in TestMain).
+func MaybeInit() {
+	if len(os.Args) == 0 || os.Args[0] != InitName {
+		return
+	}
+	code, err := initMain()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "haven sandbox: %v\n", err)
+		os.Exit(125)
+	}
+	os.Exit(code)
+}
+
+func initMain() (int, error) {
+	// prctl settings belong to a thread, and a child inherits its parent
+	// thread's: stay on one thread from setting no_new_privs to starting
+	// the app.
+	goruntime.LockOSThread()
+	var sp spec
+	if err := json.Unmarshal([]byte(os.Getenv(specEnv)), &sp); err != nil {
+		return 0, fmt.Errorf("bad spec: %w", err)
+	}
+	os.Unsetenv(specEnv)
+	if err := buildRoot(sp); err != nil {
+		return 0, err
+	}
+	if err := syscall.Sethostname([]byte(sp.Hostname)); err != nil {
+		return 0, fmt.Errorf("hostname: %w", err)
+	}
+	// No program started from here can gain privileges (setuid bits, file
+	// capabilities). Inherited by the app.
+	if _, _, e := syscall.RawSyscall(syscall.SYS_PRCTL, 38 /* PR_SET_NO_NEW_PRIVS */, 1, 0); e != 0 {
+		return 0, fmt.Errorf("no_new_privs: %v", e)
+	}
+	// Find the program on the app's PATH, not this init's (it has none).
+	for _, kv := range sp.Env {
+		if v, ok := strings.CutPrefix(kv, "PATH="); ok {
+			os.Setenv("PATH", v)
+		}
+	}
+	cmd := exec.Command(sp.Argv[0], sp.Argv[1:]...)
+	cmd.Dir, cmd.Env = sp.Dir, sp.Env
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = nil, os.Stdout, os.Stderr
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Credential: &syscall.Credential{Uid: uint32(sp.UID), Gid: uint32(sp.GID), Groups: []uint32{}},
+		Setpgid:    true,
+	}
+	sigs := make(chan os.Signal, 4)
+	signal.Notify(sigs, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
+	if err := cmd.Start(); err != nil {
+		return 0, fmt.Errorf("start: %w", err)
+	}
+	main := cmd.Process.Pid
+	go func() {
+		for s := range sigs { // pass stop signals on to the app's whole group
+			syscall.Kill(-main, s.(syscall.Signal))
+		}
+	}()
+	// Reap every child (orphans re-parent to us, PID 1) until the app exits;
+	// then exiting ends the namespace, which kills whatever is left.
+	for {
+		var ws syscall.WaitStatus
+		pid, err := syscall.Wait4(-1, &ws, 0, nil)
+		if err != nil {
+			if errors.Is(err, syscall.EINTR) {
+				continue
+			}
+			return 0, fmt.Errorf("wait: %w", err)
+		}
+		if pid != main {
+			continue
+		}
+		switch {
+		case ws.Exited():
+			return ws.ExitStatus(), nil
+		case ws.Signaled():
+			return 128 + int(ws.Signal()), nil
+		}
+	}
+}
+
+// buildRoot assembles the private root and moves into it.
+func buildRoot(sp spec) error {
+	// Mount changes stay in this namespace.
+	if err := syscall.Mount("", "/", "", syscall.MS_REC|syscall.MS_PRIVATE, ""); err != nil {
+		return fmt.Errorf("make mounts private: %w", err)
+	}
+	root := sp.RootBase
+	if err := syscall.Mount("tmpfs", root, "tmpfs", syscall.MS_NOSUID|syscall.MS_NODEV, "mode=0755,size=16m"); err != nil {
+		return fmt.Errorf("root tmpfs: %w", err)
+	}
+	for _, d := range systemDirs {
+		fi, err := os.Lstat(d)
+		if err != nil {
+			continue
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			target, err := os.Readlink(d)
+			if err != nil {
+				return err
+			}
+			if err := os.MkdirAll(filepath.Dir(root+d), 0o755); err != nil {
+				return err
+			}
+			if err := os.Symlink(target, root+d); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := bind(d, root+d, true); err != nil {
+			return err
+		}
+	}
+	// A private /tmp first: writable folders may lie under it and are
+	// bound on top.
+	if err := os.MkdirAll(root+"/tmp", 0o1777); err != nil {
+		return err
+	}
+	if err := syscall.Mount("tmpfs", root+"/tmp", "tmpfs", syscall.MS_NOSUID|syscall.MS_NODEV, "mode=1777,size=256m"); err != nil {
+		return fmt.Errorf("tmp: %w", err)
+	}
+	for _, d := range sp.Writable {
+		if err := bind(d, root+d, false); err != nil {
+			return err
+		}
+	}
+	for _, d := range sp.ReadOnly {
+		if err := bind(d, root+d, true); err != nil {
+			return err
+		}
+	}
+	for _, d := range sp.Hide {
+		if _, err := os.Stat(root + d); err == nil {
+			if err := syscall.Mount("tmpfs", root+d, "tmpfs", syscall.MS_RDONLY|syscall.MS_NOSUID|syscall.MS_NODEV|syscall.MS_NOEXEC, "size=4k,mode=0555"); err != nil {
+				return fmt.Errorf("hide %s: %w", d, err)
+			}
+		}
+	}
+	if err := makeDev(root + "/dev"); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(root+"/proc", 0o555); err != nil {
+		return err
+	}
+	// A fresh /proc shows only this process tree (the new PID namespace).
+	if err := syscall.Mount("proc", root+"/proc", "proc", syscall.MS_NOSUID|syscall.MS_NODEV|syscall.MS_NOEXEC, ""); err != nil {
+		return fmt.Errorf("proc: %w", err)
+	}
+	old := root + "/.old"
+	if err := os.Mkdir(old, 0o700); err != nil {
+		return err
+	}
+	if err := syscall.PivotRoot(root, old); err != nil {
+		return fmt.Errorf("pivot_root: %w", err)
+	}
+	if err := os.Chdir("/"); err != nil {
+		return err
+	}
+	// The host's root is gone from view.
+	if err := syscall.Unmount("/.old", syscall.MNT_DETACH); err != nil {
+		return fmt.Errorf("drop old root: %w", err)
+	}
+	return os.Remove("/.old")
+}
+
+// bind mounts src at dst; read-only binds are also nosuid and nodev.
+func bind(src, dst string, ro bool) error {
+	if err := os.MkdirAll(dst, 0o755); err != nil {
+		return err
+	}
+	if err := syscall.Mount(src, dst, "", syscall.MS_BIND|syscall.MS_REC, ""); err != nil {
+		return fmt.Errorf("bind %s: %w", src, err)
+	}
+	flags := uintptr(syscall.MS_BIND | syscall.MS_REMOUNT | syscall.MS_NOSUID | syscall.MS_NODEV)
+	if ro {
+		flags |= syscall.MS_RDONLY
+	}
+	if err := syscall.Mount("", dst, "", flags, ""); err != nil {
+		return fmt.Errorf("remount %s: %w", src, err)
+	}
+	return nil
+}
+
+// makeDev gives the sandbox a minimal /dev: the few harmless devices
+// programs expect, and nothing else (no disks, no /dev/mem).
+func makeDev(dev string) error {
+	if err := os.MkdirAll(dev, 0o755); err != nil {
+		return err
+	}
+	if err := syscall.Mount("tmpfs", dev, "tmpfs", syscall.MS_NOSUID|syscall.MS_NOEXEC, "mode=0755,size=64k"); err != nil {
+		return fmt.Errorf("dev: %w", err)
+	}
+	for _, d := range []string{"null", "zero", "full", "random", "urandom", "tty"} {
+		f, err := os.Create(dev + "/" + d)
+		if err != nil {
+			return err
+		}
+		f.Close()
+		if err := syscall.Mount("/dev/"+d, dev+"/"+d, "", syscall.MS_BIND, ""); err != nil {
+			return fmt.Errorf("dev %s: %w", d, err)
+		}
+	}
+	for name, target := range map[string]string{"fd": "/proc/self/fd", "stdin": "/proc/self/fd/0", "stdout": "/proc/self/fd/1", "stderr": "/proc/self/fd/2"} {
+		if err := os.Symlink(target, dev+"/"+name); err != nil {
+			return err
+		}
+	}
+	if err := os.MkdirAll(dev+"/shm", 0o1777); err != nil {
+		return err
+	}
+	return syscall.Mount("tmpfs", dev+"/shm", "tmpfs", syscall.MS_NOSUID|syscall.MS_NODEV, "mode=1777,size=64m")
+}
+
+// ErrUnsupported says this machine cannot isolate apps.
+var ErrUnsupported = errors.New("sandbox: needs Linux and root")
+
+// Supported reports whether this process can create sandboxes.
+func Supported() error {
+	if os.Geteuid() != 0 {
+		return ErrUnsupported
+	}
+	return nil
+}

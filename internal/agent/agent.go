@@ -42,6 +42,7 @@ import (
 	"github.com/Kanchi11/haven/internal/archive"
 	"github.com/Kanchi11/haven/internal/logstore"
 	"github.com/Kanchi11/haven/internal/runtime"
+	"github.com/Kanchi11/haven/internal/sandbox"
 )
 
 // Config configures an agent.
@@ -57,6 +58,11 @@ type Config struct {
 	StartTimeout time.Duration
 	MaxLine      int
 	Log          *slog.Logger
+	// Isolate runs builds and apps in sandboxes (M6; Linux, as root).
+	Isolate bool
+	// Hide lists folders under visible system folders that sandboxes must
+	// not see, such as /etc/haven.
+	Hide []string
 }
 
 func (c *Config) defaults() {
@@ -98,6 +104,8 @@ type Agent struct {
 	beat        chan struct{}   // an app changed state: report it now, not at the next tick
 	cps         *endpoints.List // control planes: only the leader answers
 
+	iso *isolation // nil: apps run as plain processes
+
 	mu      sync.Mutex
 	insts   map[string]*instance
 	builds  map[string]*sync.Mutex // per artifact: one build at a time
@@ -124,6 +132,12 @@ func New(cfg Config) (*Agent, error) {
 	a := &Agent{cfg: cfg, http: &http.Client{}, insts: map[string]*instance{}, builds: map[string]*sync.Mutex{},
 		beat: make(chan struct{}, 1), cps: cps}
 	a.ship = &shipper{a: a, max: 10_000}
+	if cfg.Isolate {
+		if a.iso, err = newIsolation(cfg.DataDir, cfg.Hide, cfg.Log); err != nil {
+			return nil, err // never fall back to running untrusted code unisolated
+		}
+		cfg.Log.Info("apps run isolated", "limits", a.iso.cg != nil)
+	}
 	a.reapOrphans()
 	return a, nil
 }
@@ -436,7 +450,20 @@ func (a *Agent) supervise(ctx context.Context, in *instance) {
 		env := append(append([]string{}, asg.Env...), "HAVEN_DATA_DIR="+data, "HAVEN_SQLITE_PATH="+filepath.Join(data, "app.db"),
 			"HAVEN_NODE="+a.cfg.Name, "HAVEN_INSTANCE="+asg.ID)
 		system("starting release %s on port %d", asg.Release, port)
-		proc, err := runtime.Start(runtime.Spec{Dir: dir, Command: asg.Start, Port: port, Env: env, Log: stdout, Stderr: stderr})
+		spec := runtime.Spec{Dir: dir, Command: asg.Start, Port: port, Env: env, Log: stdout, Stderr: stderr}
+		unlimit := func() int { return 0 }
+		if a.iso != nil && asg.Start != "" {
+			spec.Sandbox, err = a.iso.forRun(asg.App, dir, data)
+			if err == nil {
+				unlimit, err = a.iso.limit(spec.Sandbox, asg.ID, sandbox.Limits{MemoryMB: asg.MemoryMB, PIDs: 512})
+			}
+			if err != nil {
+				in.set(func(s *agentapi.InstanceStatus) { s.State, s.Error = agentapi.Failed, err.Error() })
+				system("cannot isolate the app: %v", err)
+				return
+			}
+		}
+		proc, err := runtime.Start(spec)
 		if err == nil {
 			wctx, cancel := context.WithTimeout(ctx, a.cfg.StartTimeout)
 			go func() { // being removed while starting ends the wait
@@ -457,6 +484,9 @@ func (a *Agent) supervise(ctx context.Context, in *instance) {
 		if err != nil {
 			stdout.Close()
 			stderr.Close()
+			if unlimit() > 0 {
+				system("stopped by the kernel: over its memory limit of %d MB", asg.MemoryMB)
+			}
 			select {
 			case <-in.stop:
 				return
@@ -497,6 +527,7 @@ func (a *Agent) supervise(ctx context.Context, in *instance) {
 			stdout.Close()
 			stderr.Close()
 			os.Remove(a.runFile(asg.ID))
+			unlimit()
 			return
 		case <-ctx.Done(): // the node is shutting down
 			stopCtx, c := context.WithTimeout(context.Background(), 10*time.Second)
@@ -505,11 +536,15 @@ func (a *Agent) supervise(ctx context.Context, in *instance) {
 			stdout.Close()
 			stderr.Close()
 			os.Remove(a.runFile(asg.ID))
+			unlimit()
 			return
 		case <-proc.Done():
 			stdout.Close()
 			stderr.Close()
 			os.Remove(a.runFile(asg.ID))
+			if unlimit() > 0 {
+				system("stopped by the kernel: over its memory limit of %d MB", asg.MemoryMB)
+			}
 			if time.Since(healthySince) > time.Minute {
 				crashes = 0 // it had been healthy: start the back-off over
 			}
@@ -554,16 +589,18 @@ func (a *Agent) prepare(ctx context.Context, asg agentapi.Assignment) (string, e
 		return "", fmt.Errorf("bad artifact name %q", asg.Artifact)
 	}
 	a.mu.Lock()
-	lock := a.builds[asg.Artifact]
+	lock := a.builds[asg.App+"/"+asg.Artifact]
 	if lock == nil {
 		lock = &sync.Mutex{}
-		a.builds[asg.Artifact] = lock
+		a.builds[asg.App+"/"+asg.Artifact] = lock
 	}
 	a.mu.Unlock()
 	lock.Lock()
 	defer lock.Unlock()
 
-	build := filepath.Join(a.cfg.DataDir, "builds", asg.Artifact)
+	// Per app: two apps with identical code still never share a build
+	// folder (each app's users own its own).
+	build := filepath.Join(a.cfg.DataDir, "builds", asg.App, asg.Artifact)
 	src := filepath.Join(build, "src")
 	if _, err := os.Stat(filepath.Join(build, ".built")); err == nil {
 		return src, nil
@@ -587,10 +624,27 @@ func (a *Agent) prepare(ctx context.Context, asg agentapi.Assignment) (string, e
 	}
 	out := logstore.NewLineWriter(a.ship.appender(asg.App, true), a.cfg.MaxLine, logstore.Stdout, asg.Release, nil)
 	defer out.Close()
+	var sb *sandbox.Config
+	if a.iso != nil && len(asg.Build) > 0 {
+		if sb, err = a.iso.forBuild(asg.App, src); err != nil {
+			return "", err
+		}
+		fmt.Fprintf(out, "==> [%s] Building isolated: own user, no access to metadata or private networks\n", a.cfg.Name)
+	}
 	for _, step := range asg.Build {
 		fmt.Fprintf(out, "==> [%s] Running: %s\n", a.cfg.Name, strings.Join(step, " "))
 		bctx, cancel := context.WithTimeout(ctx, a.cfg.BuildTimeout)
-		err := runtime.Run(bctx, src, step, out)
+		unlimit := func() int { return 0 }
+		if sb != nil {
+			if unlimit, err = a.iso.limit(sb, "build-"+asg.ID, sandbox.Limits{MemoryMB: 1024, PIDs: 1024}); err != nil {
+				cancel()
+				return "", err
+			}
+		}
+		err := runtime.RunIn(bctx, sb, src, step, out)
+		if unlimit() > 0 {
+			fmt.Fprintf(out, "==> [%s] The build went over its memory limit of 1024 MB\n", a.cfg.Name)
+		}
 		cancel()
 		if err != nil {
 			fmt.Fprintf(out, "==> [%s] Build failed: %v\n", a.cfg.Name, err)

@@ -20,9 +20,11 @@ import (
 
 	"github.com/Kanchi11/haven/internal/agent"
 	"github.com/Kanchi11/haven/internal/auth"
+	"github.com/Kanchi11/haven/internal/sandbox"
 )
 
 func main() {
+	sandbox.MaybeInit() // this binary is also the sandboxes' init process
 	home, _ := os.UserHomeDir()
 	host, _ := os.Hostname()
 	name := flag.String("name", strings.ToLower(strings.Split(host, ".")[0]), "this node's unique name")
@@ -32,6 +34,8 @@ func main() {
 	data := flag.String("data", filepath.Join(home, ".haven-agent"), "this agent's folder: builds and app data")
 	addr := flag.String("addr", "127.0.0.1", "address routers use to reach this machine's apps")
 	capacity := flag.Int("capacity-mb", 2048, "memory the scheduler may place on this machine")
+	isolate := flag.Bool("isolate", false, "run builds and apps in sandboxes: own users, namespaces, cgroup limits, no outgoing connections (Linux, as root)")
+	hide := flag.String("hide", "/etc/haven", "comma-separated folders sandboxes must not see")
 	flag.Parse()
 
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
@@ -53,7 +57,7 @@ func main() {
 		token = s.NodeToken
 	}
 	a, err := agent.New(agent.Config{Name: *name, ControlPlane: strings.TrimRight(*cp, "/"), Token: token,
-		DataDir: *data, Addr: *addr, CapacityMB: *capacity, Log: log})
+		DataDir: *data, Addr: *addr, CapacityMB: *capacity, Log: log, Isolate: *isolate, Hide: splitList(*hide)})
 	if err != nil {
 		log.Error("agent", "err", err)
 		os.Exit(1)
@@ -63,4 +67,14 @@ func main() {
 	defer stop()
 	a.Run(ctx)
 	log.Info("agent stopped")
+}
+
+func splitList(v string) []string {
+	var out []string
+	for _, p := range strings.Split(v, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
 }

@@ -1,0 +1,18 @@
+[Unit]
+Description=Haven node agent
+ConditionPathExists=/opt/haven/current/bin/haven-agent
+After=havend.service
+[Service]
+# Root, like any container runtime: it creates namespaces, cgroups and
+# firewall rules, and starts every build and app as that app's own
+# unprivileged user (ADR 0014).
+User=root
+Environment=HOME=/var/lib/haven
+ExecStart=/opt/haven/current/bin/haven-agent --name node-1 --control-plane-data /var/lib/haven/cp --data /var/lib/haven/agent --capacity-mb 1400 --isolate --hide /etc/haven
+# The agent's cgroup is handed to it, to make one per app copy with limits.
+Delegate=yes
+Restart=always
+RestartSec=2
+NoNewPrivileges=yes
+[Install]
+WantedBy=multi-user.target
