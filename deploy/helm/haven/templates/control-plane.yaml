@@ -46,6 +46,7 @@ spec:
                 labelSelector:
                   matchLabels: {{- include "haven.selector" . | nindent 20 }}
                     app.kubernetes.io/component: control-plane
+      initContainers: {{- include "haven.keysInit" (list . "/data" "data") | nindent 8 }}
       containers:
         - name: havend
           image: {{ include "haven.image" . }}
@@ -73,10 +74,9 @@ spec:
           securityContext: {{- include "haven.containerSecurity" . | nindent 12 }}
           volumeMounts:
             - {name: data, mountPath: /data}
-            - {name: keys, mountPath: /data/secrets.json, subPath: secrets.json, readOnly: true}
             - {name: tmp, mountPath: /tmp}
       volumes:
         - {name: data, emptyDir: {}}   # state and artifacts live in Postgres
         - {name: tmp, emptyDir: {}}
-        - name: keys
+        - name: keys-src
           secret: {secretName: {{ include "haven.fullname" . }}-keys, defaultMode: 0440}

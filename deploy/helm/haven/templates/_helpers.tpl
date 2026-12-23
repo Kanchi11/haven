@@ -49,3 +49,27 @@ allowPrivilegeEscalation: false
 readOnlyRootFilesystem: true
 capabilities: {drop: [ALL]}
 {{- end -}}
+
+{{/*
+Haven refuses a keys file anyone but its owner can read (mode 0600), and
+Kubernetes mounts secret files owned by root. So an init container copies
+the file into a folder of the pod's own, owned by the program's user.
+Call with (list . "/target/dir").
+*/}}
+{{- define "haven.keysInit" -}}
+{{- $root := index . 0 -}}
+- name: keys
+  image: {{ include "haven.image" $root }}
+  imagePullPolicy: {{ $root.Values.image.pullPolicy }}
+  command: [/bin/sh, -c, "umask 077 && cp /keys-src/secrets.json {{ index . 1 }}/secrets.json"]
+  securityContext: {{- include "haven.containerSecurity" $root | nindent 4 }}
+  volumeMounts:
+    - {name: keys-src, mountPath: /keys-src, readOnly: true}
+    - {name: {{ index . 2 }}, mountPath: {{ index . 1 }}}
+{{- end -}}
+
+{{- define "haven.keysVolumes" -}}
+- name: keys-src
+  secret: {secretName: {{ include "haven.fullname" . }}-keys, defaultMode: 0440}
+- {name: keys, emptyDir: {medium: Memory, sizeLimit: 1Mi}}
+{{- end -}}

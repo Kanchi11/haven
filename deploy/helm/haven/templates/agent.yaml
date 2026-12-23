@@ -17,7 +17,10 @@ spec:
     spec:
       {{- if not .Values.agent.isolate }}
       securityContext: {{- include "haven.podSecurity" . | nindent 8 }}
+      {{- else }}
+      securityContext: {fsGroup: 10001}   # so the keys copier (user 10001) can read the mounted keys
       {{- end }}
+      initContainers: {{- include "haven.keysInit" (list . "/keys" "keys") | nindent 8 }}
       containers:
         - name: agent
           image: {{ include "haven.image" . }}
@@ -49,11 +52,10 @@ spec:
             capabilities: {drop: [ALL]}
           {{- end }}
           volumeMounts:
-            - {name: keys, mountPath: /keys, readOnly: true}
+            - {name: keys, mountPath: /keys}
             - {name: work, mountPath: /var/lib/haven-agent}
             - {name: tmp, mountPath: /tmp}
       volumes:
-        - name: keys
-          secret: {secretName: {{ include "haven.fullname" . }}-keys, defaultMode: 0440}
+        {{- include "haven.keysVolumes" . | nindent 8 }}
         - {name: work, emptyDir: {}}
         - {name: tmp, emptyDir: {}}

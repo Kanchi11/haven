@@ -28,6 +28,7 @@ spec:
         checksum/keys: {{ include (print $.Template.BasePath "/secrets.yaml") . | sha256sum }}
     spec:
       securityContext: {{- include "haven.podSecurity" . | nindent 8 }}
+      initContainers: {{- include "haven.keysInit" (list . "/keys" "keys") | nindent 8 }}
       containers:
         - name: router
           image: {{ include "haven.image" . }}
@@ -71,7 +72,6 @@ spec:
           resources: {{- toYaml .Values.router.resources | nindent 12 }}
           securityContext: {{- include "haven.containerSecurity" . | nindent 12 }}
           volumeMounts:
-            - {name: keys, mountPath: /keys, readOnly: true}
+            - {name: keys, mountPath: /keys}
       volumes:
-        - name: keys
-          secret: {secretName: {{ include "haven.fullname" . }}-keys, defaultMode: 0440}
+        {{- include "haven.keysVolumes" . | nindent 8 }}
