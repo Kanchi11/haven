@@ -59,6 +59,6 @@ second=$(leader)
 echo "new leader: $second"
 forward "$second"
 haven apps | tee /tmp/apps.txt
-grep notes /tmp/apps.txt | grep -qi live || { echo "notes is not live after the failover" >&2; exit 1; }
+grep "^notes " /tmp/apps.txt | grep -q running || { echo "notes is not running after the failover" >&2; exit 1; }
 haven deploy examples/notes --name notes   # and the new leader can deploy
 echo "smoke test passed"
