@@ -25,7 +25,9 @@ export function AppPage() {
   return (
     <section>
       <p>
-        <Link to="/">← Apps</Link>
+        <Link to="/" className="back">
+          ← All apps
+        </Link>
       </p>
       <div className="app-head">
         <h1>{name}</h1>

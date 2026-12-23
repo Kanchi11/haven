@@ -1,7 +1,87 @@
 import { useState } from "react";
 import { useNavigate } from "react-router";
 import { api, type AppInfo } from "../../api";
-import { ErrorNote, StatusBadge } from "../../components/ui";
+import { ErrorNote, StatusBadge, isForbidden } from "../../components/ui";
+
+// Controls changes how many copies run and when the app sleeps. People who
+// may only view the app get a 403 from the API, shown in words.
+function Controls({ info, onChange }: { info: AppInfo; onChange: () => void }) {
+  const [copies, setCopies] = useState(info.replicas ?? 1);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<Error>();
+  const [done, setDone] = useState("");
+
+  async function act(what: string, fn: () => Promise<unknown>) {
+    setBusy(true);
+    setError(undefined);
+    setDone("");
+    try {
+      await fn();
+      setDone(what);
+      onChange();
+    } catch (e) {
+      setError(e as Error);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const sleepChoice = info.sleep_after === "never" ? "never" : "default";
+  return (
+    <section className="panel" aria-labelledby="controls-title">
+      <h2 id="controls-title">Controls</h2>
+      <div className="controls">
+        <form
+          className="row"
+          onSubmit={(e) => {
+            e.preventDefault();
+            act(`Copies set to ${copies}`, () => api.scale(info.name, copies));
+          }}
+        >
+          <label className="inline">
+            Copies
+            <input type="number" min={1} max={20} value={copies} onChange={(e) => setCopies(Number(e.target.value))} className="narrow" />
+          </label>
+          <button type="submit" disabled={busy || copies === (info.replicas ?? 1)}>
+            Apply
+          </button>
+        </form>
+        <div className="row">
+          {info.asleep ? (
+            <button type="button" disabled={busy} onClick={() => act("Waking up", () => api.wake(info.name))}>
+              Wake now
+            </button>
+          ) : (
+            <button type="button" className="ghost" disabled={busy || !info.current} onClick={() => act("Put to sleep", () => api.sleep(info.name, "now"))}>
+              Sleep now
+            </button>
+          )}
+          <label className="inline">
+            Sleep when idle
+            <select
+              value={sleepChoice}
+              disabled={busy}
+              onChange={(e) => act(e.target.value === "never" ? "Will not sleep" : "Sleeps when idle", () => api.sleep(info.name, e.target.value))}
+            >
+              <option value="default">yes</option>
+              <option value="never">never</option>
+            </select>
+          </label>
+        </div>
+      </div>
+      {isForbidden(error) ? (
+        <p className="muted">Only the app's owners and editors can change these.</p>
+      ) : (
+        <ErrorNote error={error} />
+      )}
+      {done && (
+        <p className="ok-note" role="status">
+          {done}.
+        </p>
+      )}
+    </section>
+  );
+}
 
 export function Overview({ info, onChange }: { info: AppInfo; onChange: () => void }) {
   const [log, setLog] = useState<{ id: string; text: string }>();
@@ -39,6 +119,7 @@ export function Overview({ info, onChange }: { info: AppInfo; onChange: () => vo
         <dt>Restarts after crashes</dt>
         <dd>{info.restarts}</dd>
       </dl>
+      <Controls info={info} onChange={onChange} />
       {info.unschedulable && (
         <p className="error" role="alert">
           Cannot place a copy: {info.unschedulable}

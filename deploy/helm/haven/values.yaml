@@ -1,0 +1,62 @@
+image:
+  repository: ghcr.io/kanchi11/haven
+  tag: ""            # default: the chart's appVersion
+  pullPolicy: IfNotPresent
+
+domain: haven.localtest.me   # apps at <app>.<domain>, console at console.<domain>
+publicPort: 80
+https: false
+# Password-less sign-in for anyone who can reach the control plane from
+# inside its pod (kubectl port-forward). Throwaway clusters only.
+devLogin: false
+
+oidc:
+  issuer: ""          # e.g. https://gitlab.com
+  clientID: ""
+  existingSecret: ""  # a Secret with key client-secret
+
+controlPlane:
+  # Two or more: one leads (holding a lease in Postgres), the others stand by
+  # and are not Ready, so the Service only ever sends traffic to the leader.
+  replicas: 2
+  sleepAfter: 15m
+  resources:
+    requests: {cpu: 50m, memory: 64Mi}
+    limits: {memory: 512Mi}
+
+router:
+  replicas: 2
+  cacheMB: 64
+  rate: 50
+  burst: 100
+  service:
+    type: ClusterIP   # LoadBalancer on a cloud
+  resources:
+    requests: {cpu: 50m, memory: 64Mi}
+    limits: {memory: 256Mi}
+
+agent:
+  capacityMB: 2048
+  # Sandboxes (ADR 0014) need root and a privileged container: per-app
+  # users, namespaces, cgroup limits, nftables. Off: apps run as the
+  # agent's own user, with only the pod's isolation.
+  isolate: false
+  resources:
+    requests: {cpu: 100m, memory: 256Mi}
+    limits: {memory: 4Gi}
+
+postgres:
+  # true: a single Postgres in the cluster (no replication; back it up).
+  # false: set url (or existingSecret with key url) to a managed database.
+  enabled: true
+  url: ""
+  existingSecret: ""
+  image: postgres:16-alpine
+  storage: 2Gi
+  storageClass: ""
+
+mcpGateway:
+  enabled: false
+  policy: |
+    server everything http://mcp-everything:3001/mcp
+    allow tool echo

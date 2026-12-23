@@ -13,7 +13,9 @@ import (
 	"flag"
 	"fmt"
 	"github.com/Kanchi11/haven/internal/backup"
+	"github.com/Kanchi11/haven/internal/jobs"
 	"github.com/Kanchi11/haven/internal/leader"
+	"github.com/Kanchi11/haven/internal/oci"
 	"github.com/Kanchi11/haven/internal/store"
 	"log/slog"
 	"net"
@@ -39,6 +41,7 @@ func main() {
 	publicPort := flag.Int("public-port", 8080, "the router's port, used in app URLs")
 	devLogin := flag.Bool("dev-login", false, "allow password-less sign-in from this machine (haven login --dev EMAIL)")
 	sleepAfter := flag.Duration("sleep-after", 15*time.Minute, "put apps to sleep after this long without requests (0: never)")
+	plainRegistries := flag.String("plain-http-registries", "", "development: comma-separated registries on this machine to reach over plain HTTP")
 	postgres := flag.String("postgres", os.Getenv("HAVEN_POSTGRES"), "keep state in this Postgres database (default $HAVEN_POSTGRES); several havend may share it, one leads")
 	leaseTTL := flag.Duration("lease", 5*time.Second, "with --postgres: leadership lease length")
 	flag.Parse()
@@ -51,7 +54,12 @@ func main() {
 		log.Warn("dev login is on: anyone on this machine can sign in as anyone")
 	}
 	cfg := controlplane.Config{DataDir: *data, Domain: *domain, PublicPort: *publicPort, DevLogin: *devLogin, SleepAfter: *sleepAfter, Log: log}
-	var err error
+	plain, err := oci.LocalPlainHosts(*plainRegistries)
+	if err != nil {
+		log.Error("flags", "err", err)
+		os.Exit(2)
+	}
+	cfg.Registry = &oci.Client{HTTP: &http.Client{Timeout: 30 * time.Second}, PlainHosts: plain}
 	if *postgres != "" {
 		err = runLeader(*listen, *postgres, *leaseTTL, cfg)
 	} else {
@@ -89,7 +97,7 @@ func runLeader(listen, dsn string, ttl time.Duration, cfg controlplane.Config) e
 	holdCtx, release := context.WithCancel(context.Background())
 	defer release()
 	lost := el.Hold(holdCtx, term)
-	cfg.Store, cfg.Blobs = pg, pg
+	cfg.Store, cfg.Blobs, cfg.Jobs = pg, pg, jobs.NewPostgres(pg.Pool())
 	err = run(listen, cfg, lost)
 	release()
 	rctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)

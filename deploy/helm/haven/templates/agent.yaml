@@ -1,0 +1,59 @@
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ include "haven.fullname" . }}-agent
+  labels: {{- include "haven.labels" . | nindent 4 }}
+    app.kubernetes.io/component: agent
+spec:
+  selector:
+    matchLabels: {{- include "haven.selector" . | nindent 6 }}
+      app.kubernetes.io/component: agent
+  template:
+    metadata:
+      labels: {{- include "haven.selector" . | nindent 8 }}
+        app.kubernetes.io/component: agent
+      annotations:
+        checksum/keys: {{ include (print $.Template.BasePath "/secrets.yaml") . | sha256sum }}
+    spec:
+      {{- if not .Values.agent.isolate }}
+      securityContext: {{- include "haven.podSecurity" . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: agent
+          image: {{ include "haven.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: [/usr/local/bin/haven-agent]
+          args:
+            - --name=$(NODE_NAME)
+            - --addr=$(POD_IP)   # routers reach this node's apps at the pod's address
+            - --control-plane={{ include "haven.cpURL" . }}
+            - --control-plane-data=/keys
+            - --data=/var/lib/haven-agent
+            - --capacity-mb={{ .Values.agent.capacityMB }}
+            {{- if .Values.agent.isolate }}
+            - --isolate
+            - --hide=/keys
+            {{- end }}
+          env:
+            - name: NODE_NAME
+              valueFrom: {fieldRef: {fieldPath: spec.nodeName}}
+            - name: POD_IP
+              valueFrom: {fieldRef: {fieldPath: status.podIP}}
+            - {name: HOME, value: /var/lib/haven-agent}
+          resources: {{- toYaml .Values.agent.resources | nindent 12 }}
+          {{- if .Values.agent.isolate }}
+          securityContext: {privileged: true, runAsUser: 0}
+          {{- else }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+          {{- end }}
+          volumeMounts:
+            - {name: keys, mountPath: /keys, readOnly: true}
+            - {name: work, mountPath: /var/lib/haven-agent}
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - name: keys
+          secret: {secretName: {{ include "haven.fullname" . }}-keys, defaultMode: 0400}
+        - {name: work, emptyDir: {}}
+        - {name: tmp, emptyDir: {}}

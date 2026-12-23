@@ -21,6 +21,7 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -32,8 +33,10 @@ import (
 	"github.com/Kanchi11/haven/internal/auth"
 	"github.com/Kanchi11/haven/internal/authz"
 	"github.com/Kanchi11/haven/internal/detect"
+	"github.com/Kanchi11/haven/internal/jobs"
 	"github.com/Kanchi11/haven/internal/logstore"
 	"github.com/Kanchi11/haven/internal/metrics"
+	"github.com/Kanchi11/haven/internal/oci"
 	"github.com/Kanchi11/haven/internal/store"
 	"github.com/Kanchi11/haven/internal/vault"
 )
@@ -43,13 +46,18 @@ type Config struct {
 	DataDir string      // state.json and every release's files
 	Store   store.Store // where state lives; nil: state.json in DataDir
 	Blobs   Blobs       // shared artifact storage (Postgres); nil: local disk only
+	Jobs    jobs.Queue  // where deploys wait for a worker; nil: in memory
+	// DeployWorkers: deploys run at once (default 2; negative: none, for tests).
+	DeployWorkers int
 	// Autoscaling: the request rate is measured over RateWindow; copies are
 	// removed only when no decision in the last StabilizeFor wanted them.
 	RateWindow, StabilizeFor, AutoscaleEvery time.Duration
 	// CanaryCheckEvery: how often a canary's error rate is judged (default 1s).
 	CanaryCheckEvery time.Duration
 	// AlertEvery: how often SLO burn-rate alerts are evaluated (default 30s).
-	AlertEvery   time.Duration
+	AlertEvery time.Duration
+	// Registry pins container images to digests on deploy (default: public registries over HTTPS).
+	Registry     *oci.Client
 	Domain       string        // apps are served at <app>.<Domain>
 	PublicPort   int           // the router's port, for URLs shown to users
 	BuildTimeout time.Duration // per build step
@@ -95,6 +103,9 @@ func (c *Config) defaults() {
 	}
 	if c.StabilizeFor == 0 {
 		c.StabilizeFor = time.Minute
+	}
+	if c.Registry == nil {
+		c.Registry = &oci.Client{HTTP: &http.Client{Timeout: 30 * time.Second}}
 	}
 	if c.AlertEvery == 0 {
 		c.AlertEvery = 30 * time.Second
@@ -162,6 +173,7 @@ type Server struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
+	jobsCh chan struct{} // a deploy was queued
 }
 
 // New opens the store in cfg.DataDir, marks deploys interrupted by a restart
@@ -181,9 +193,13 @@ func New(cfg Config) (*Server, error) {
 		}
 		st = f
 	}
+	if cfg.Jobs == nil {
+		cfg.Jobs = jobs.NewMemory()
+	}
+	queued := (&Server{cfg: cfg}).pendingDeploys()
 	err := st.Update(func(s *store.State) error {
 		for _, r := range s.Releases {
-			if r.Status == store.Building || r.Status == store.Starting {
+			if (r.Status == store.Building || r.Status == store.Starting) && !queued[r.ID] {
 				r.Status, r.Error, r.Finished = store.Failed, "control plane restarted during the deploy", time.Now()
 			}
 		}
@@ -229,6 +245,7 @@ func New(cfg Config) (*Server, error) {
 		series:        map[string]*ring{}, alerts: map[string]Alert{},
 		routesChanged: make(chan struct{}),
 		epoch:         newEpoch(),
+		jobsCh:        make(chan struct{}, 1),
 		ctx:           ctx, cancel: cancel,
 	}
 	if err := s.migrateArtifacts(); err != nil {
@@ -239,6 +256,14 @@ func New(cfg Config) (*Server, error) {
 	go s.scheduleLoop()
 	go s.autoscaleLoop()
 	go s.alertLoop()
+	workers := cfg.DeployWorkers
+	if workers == 0 {
+		workers = 2
+	}
+	for range max(workers, 0) {
+		s.wg.Add(1)
+		go s.deployWorker()
+	}
 	return s, nil
 }
 
@@ -334,11 +359,10 @@ func (s *Server) CreateRelease(app, id string) (*store.Release, error) {
 	if err != nil {
 		return nil, err
 	}
-	s.wg.Add(1)
-	go func() {
-		defer s.wg.Done()
-		s.deploy(app, id)
-	}()
+	if err := s.enqueueDeploy(app, id); err != nil {
+		s.fail(id, nil, err)
+		return nil, err
+	}
 	return rel, nil
 }
 
@@ -370,6 +394,22 @@ func (s *Server) deploy(app, id string) {
 		return
 	}
 	say("Detected %s app: %s", plan.Kind, plan.Reason)
+	if plan.Kind == detect.Image {
+		// Pinned now, so every copy on every machine runs the same bytes,
+		// and the release means the same image forever after.
+		ref, err := oci.ParseRef(plan.Image)
+		if err == nil {
+			ctx, cancel := context.WithTimeout(s.ctx, time.Minute)
+			ref, err = s.cfg.Registry.Pin(ctx, ref)
+			cancel()
+		}
+		if err != nil {
+			s.fail(id, say, fmt.Errorf("image: %w", err))
+			return
+		}
+		plan.Image = ref.String()
+		say("Image pinned to %s", ref.Digest)
+	}
 
 	// The source becomes an artifact named by its SHA-256: nodes download it
 	// and refuse anything whose checksum differs (an image digest, in

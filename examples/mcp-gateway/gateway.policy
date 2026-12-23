@@ -1,0 +1,14 @@
+# Haven MCP gateway policy: which tools an agent may see and call.
+# Rules are tried in order; the first that matches decides; no match: denied.
+
+server files  http://127.0.0.1:3001/mcp
+server search http://127.0.0.1:3002/mcp
+
+pin    on      # a tool whose definition changes is hidden until approved
+screen block   # hide tools whose descriptions read like orders to the model
+
+deny  tool delete_*
+deny  tool *_shell*
+allow tool read_file  when server files and arg path under "/workspace"  rate 60/min
+allow tool write_file when server files and arg path under "/workspace/out"  rate 10/min
+allow tool web_search when server search and arg query not-matches "(?i)(password|api[_ -]?key|secret)"  rate 30/min

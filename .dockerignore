@@ -1,0 +1,9 @@
+.git
+bin
+web/node_modules
+web/dist
+web/test-results
+web/playwright-report
+infra/aws/.terraform
+**/*.tfstate*
+**/*.tfvars

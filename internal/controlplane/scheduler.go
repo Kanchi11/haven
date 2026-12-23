@@ -508,6 +508,7 @@ func (s *Server) writeAssignments(w http.ResponseWriter, name string) {
 		artifact string
 		build    [][]string
 		start    string
+		image    string
 	}
 	rels := map[string]relInfo{}
 	var apps []string
@@ -517,7 +518,7 @@ func (s *Server) writeAssignments(w http.ResponseWriter, name string) {
 		}
 		for id, r := range st.Releases {
 			if r.Plan != nil {
-				rels[id] = relInfo{r.Artifact, r.Plan.Build, r.Plan.Start}
+				rels[id] = relInfo{r.Artifact, r.Plan.Build, r.Plan.Start, r.Plan.Image}
 			}
 		}
 	})
@@ -552,7 +553,7 @@ func (s *Server) writeAssignments(w http.ResponseWriter, name string) {
 		}
 		sort.Strings(env)
 		out.Assignments = append(out.Assignments, agentapi.Assignment{ID: p.id, App: p.app, Release: p.release, Gen: p.gen,
-			Artifact: ri.artifact, Build: ri.build, Start: ri.start, Env: env, Redact: secrets, MemoryMB: p.memMB})
+			Artifact: ri.artifact, Build: ri.build, Start: ri.start, Image: ri.image, Env: env, Redact: secrets, MemoryMB: p.memMB})
 	}
 	sort.Slice(out.Assignments, func(i, j int) bool { return out.Assignments[i].ID < out.Assignments[j].ID })
 	writeJSON(w, http.StatusOK, out)

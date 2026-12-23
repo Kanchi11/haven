@@ -4,7 +4,7 @@ A cloud for small software: a safe home for the tools people build with coding a
 
 **What this project is.** A from-scratch platform in the style of Vercel, Cloud Run or Heroku, built to learn and demonstrate how such systems work underneath: a scheduler and failure detection across machines, a load-balancing reverse proxy, sign-in and permissions, encryption, a log store, scale to zero, a web console, and the tests and design records behind each. It does not try to replace those products. Where it aims to stand apart is safety for software that AI agents write and use (see the [roadmap](docs/design.md#milestones)). Every design choice is recorded with its reasons in [docs/adr](docs/adr), and the numbers quoted here were measured.
 
-> Status: **live on AWS since 22 December 2026, M5 done.** Haven runs on one small EC2 machine in us-east-2, set up by [Terraform](infra/aws), with HTTPS, GitLab sign-in and deploys from GitHub Actions; apps are deployed to it from a laptop with `haven deploy`. Under it: a Postgres store with leader election so a second control plane takes over in about 5 s (M5.4); request metrics, SLOs and burn-rate alerts (M5.5); autoscaling and canary deploys that roll back on their own (M5.6); load balancing across machines, failure detection and scale to zero (M5.1 to M5.3). Before it: a React and TypeScript console (M4); storage, encrypted secrets and a log store built from scratch (M3); a login wall with Google-Doc-style sharing (M2); one-command deploys with zero-downtime releases (M1). M6 has begun: every app now runs as its own user, in its own namespaces and private root, under memory and process limits, with no outgoing connections ([ADR 0014](docs/adr/0014-app-isolation.md)). See the [milestones](docs/design.md#milestones).
+> Status: **live on AWS since 22 December 2026, M5 done.** Haven runs on one small EC2 machine in us-east-2, set up by [Terraform](infra/aws), with HTTPS, GitLab sign-in and deploys from GitHub Actions; apps are deployed to it from a laptop with `haven deploy`. Under it: a Postgres store with leader election so a second control plane takes over in about 5 s (M5.4); request metrics, SLOs and burn-rate alerts (M5.5); autoscaling and canary deploys that roll back on their own (M5.6); load balancing across machines, failure detection and scale to zero (M5.1 to M5.3). Before it: a React and TypeScript console (M4); storage, encrypted secrets and a log store built from scratch (M3); a login wall with Google-Doc-style sharing (M2); one-command deploys with zero-downtime releases (M1). M6 has begun: every app now runs as its own user, in its own namespaces and private root, under memory and process limits, with no outgoing connections ([ADR 0014](docs/adr/0014-app-isolation.md)), and container images run in a network of their own ([ADR 0015](docs/adr/0015-container-images.md)). Also new: deploys that survive a control-plane failover and a cache at the edge ([ADR 0016](docs/adr/0016-deploy-queue-and-edge-cache.md)), an MCP gateway that defends agents against poisoned tools ([ADR 0017](docs/adr/0017-mcp-gateway.md)), and a Helm chart and a highly available AWS stack, with checks that run in CI ([ADR 0018](docs/adr/0018-kubernetes-and-ha-aws.md)). See the [milestones](docs/design.md#milestones).
 
 ## Try it
 
@@ -26,7 +26,7 @@ In another terminal:
 ./bin/haven access notes
 ```
 
-Open **`http://console.localhost:8080`** for the dashboard: your apps, releases and build logs, live logs, sharing, secrets and the audit trail.
+Open **`http://console.localhost:8080`** for the dashboard: your apps at a glance, the machines and how full they are, and for each app its releases and build logs, copies, sleep and scale controls, metrics, live logs, sharing, secrets and the audit trail.
 
 Open `http://notes.localhost:8080` in Chrome and sign in as `sam@example.com`: you are in, and every note you add records that it was you. Sign in as anyone else: no access. `haven unshare notes sam@example.com` locks Sam out again at once. Redeploy: the notes are still there.
 
@@ -45,6 +45,7 @@ Open `http://notes.localhost:8080` in Chrome and sign in as `sam@example.com`: y
 | `haven canary APP --steps 10,50 --bake 60s` | new releases get 10%, then 50% of requests first, and roll back on their own if they fail more often than the serving release ([ADR 0011](docs/adr/0011-canary-deploys.md)) |
 | `haven metrics APP` | requests/s, failure rate, p50/p95/p99 and SLO status; the console's Metrics tab charts them ([ADR 0012](docs/adr/0012-metrics-slos-and-alerts.md)) |
 | `haven slo APP --availability 99.5 --latency 500ms` | set the app's objectives; burn-rate alerts fire when the error budget is spent too fast |
+| `haven deploy --image IMAGE --name APP` | run a container image from a public registry: pinned to its digest, verified, run isolated ([ADR 0015](docs/adr/0015-container-images.md)) |
 | `haven apps`, `haven delete APP` | |
 
 **Add a machine:** in another terminal, `./bin/haven-agent --name node-2 --data /tmp/haven-node-2`. Then `haven scale notes 2` puts one copy on each; stop a machine with Ctrl-C and watch `haven nodes` and the console move its copy.
@@ -107,6 +108,11 @@ haven deploy ──upload──▶ havend (control plane)          router :8080
 - **Metrics, SLOs and alerts** ([ADR 0012](docs/adr/0012-metrics-slos-and-alerts.md)): the router measures every request into latency histograms; the control plane keeps six hours per app, judges availability and latency objectives with multi-window burn-rate alerts (Google SRE workbook), and serves Prometheus metrics. Measuring cost no visible throughput.
 - **Backups with a tested restore:** a manifest of SHA-256 sums, and a restore drill in the tests and in the AWS runbook.
 - **Apps are isolated** ([ADR 0014](docs/adr/0014-app-isolation.md)): each app runs as its own Linux user, in its own process, mount, hostname and IPC namespaces, in a private root where Haven's data does not exist, with no_new_privs, cgroup v2 memory and process limits, and a firewall that lets it answer requests but open no connection. A deliberately malicious app could not read the master key, reach the cloud metadata address, or connect to the control plane.
+- **Container images, from the specs** ([ADR 0015](docs/adr/0015-container-images.md)): tags are pinned to digests on deploy; every byte pulled is checked against its SHA-256; layers are unpacked with whiteouts and with paths resolved inside the image, so a symbolic link cannot carry a write onto the host; the image runs as the app's whole read-only filesystem in the sandbox.
+- **Deploys survive failover** ([ADR 0016](docs/adr/0016-deploy-queue-and-edge-cache.md)): uploads are kept in Postgres and deploys are jobs claimed with `FOR UPDATE SKIP LOCKED` under a lease, so a deploy a dead leader started is finished by the next one.
+- **A cache at the edge:** routers keep answers the app marked fresh, following the shared-cache rules of RFC 9111, and never share one person's private page with another.
+- **An MCP gateway against tool poisoning** ([ADR 0017](docs/adr/0017-mcp-gateway.md)): between agents and MCP servers, it pins each tool's definition by hash and hides it if it changes, screens descriptions for instructions aimed at the model, and checks every call against a small policy language (`allow tool read_file when arg path under "/workspace" rate 60/min`).
+- **Kubernetes and high availability** ([ADR 0018](docs/adr/0018-kubernetes-and-ha-aws.md)): a Helm chart where only the leader is Ready, so the Service follows failovers, tested on kind in CI by killing the leader; and a Terraform stack with a VPC, an Auto Scaling group, two load balancers, RDS and ECR.
 - **Uploads are untrusted:** archives are unpacked with path checks, no links, and size and file limits; `.env` files are never uploaded; apps get a short allow-list of environment variables.
 
 ## Layout
@@ -117,6 +123,9 @@ cmd/haven/              CLI for people and coding agents
 cmd/havend/             control plane binary
 cmd/haven-agent/        node agent binary
 cmd/router/             edge router binary
+cmd/haven-mcp-gateway/  MCP gateway binary
+internal/jobs/          durable job queue with leases (Postgres SKIP LOCKED, or memory)
+internal/mcpgw/         MCP gateway: pinning, screening, policy language
 internal/controlplane/  API, deploy pipeline, scheduler, node API, route publishing, access and tokens
 internal/detect/        works out how to build and start an app
 internal/agent/         node agent: runs assigned app copies, heartbeats, ships logs
@@ -135,11 +144,14 @@ internal/logstore/      append-only log store (app logs and audit)
 internal/vault/         envelope encryption for secrets
 internal/runtime/       starts, health-checks and stops app processes
 internal/sandbox/       isolation: users, namespaces, private root, cgroups, firewall
+internal/oci/           container images: registry client, digest checks, safe unpacking
 internal/store/         state: a file saved atomically, or Postgres with fenced writes
 internal/router/        routing table, reverse proxy, route watch, login wall, console and API hosts
 internal/version/       build version
-deploy/             container images, and the agent's systemd unit shipped with each release
-infra/aws/          Terraform for running Haven on AWS, and its runbook
+deploy/             container images, the Helm chart (deploy/helm), and the agent's systemd unit
+infra/aws/          Terraform for the live single-machine deployment, and its runbook
+infra/aws-ha/       Terraform for a highly available deployment (on demand)
+examples/           sample apps, and an MCP gateway policy
 docs/               design notes and architecture decision records
 ```
 

@@ -24,7 +24,12 @@ const (
 	Static Kind = "static"
 	Python Kind = "python"
 	Node   Kind = "node"
+	Image  Kind = "image" // a container image, run as it is
 )
+
+// ImageFile marks an upload that deploys a container image instead of code:
+// {"image": "nginx:1.27"}. haven deploy --image writes it.
+const ImageFile = "haven-image.json"
 
 // Plan says how to build and start an app. Commands run in the app's folder.
 // Start is a shell command; the platform sets PORT and the app must listen on
@@ -33,6 +38,7 @@ type Plan struct {
 	Kind   Kind       `json:"kind"`
 	Build  [][]string `json:"build,omitempty"` // argv lists, run in order
 	Start  string     `json:"start,omitempty"` // empty for static sites
+	Image  string     `json:"image,omitempty"` // for Kind Image: the reference, pinned to a digest on deploy
 	Reason string     `json:"reason"`          // why this plan, for the deploy log
 }
 
@@ -47,6 +53,8 @@ func Detect(dir string) (Plan, error) {
 		return Plan{}, err
 	}
 	switch {
+	case exists(dir, ImageFile):
+		return image(dir)
 	case exists(dir, "package.json"):
 		return node(dir, procfileWeb)
 	case exists(dir, "requirements.txt") || exists(dir, "pyproject.toml") || len(glob(dir, "*.py")) > 0:
@@ -243,4 +251,18 @@ func contains(list []string, s string) bool {
 // shellQuote wraps s in single quotes for sh.
 func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func image(dir string) (Plan, error) {
+	b, err := os.ReadFile(filepath.Join(dir, ImageFile))
+	if err != nil {
+		return Plan{}, err
+	}
+	var spec struct {
+		Image string `json:"image"`
+	}
+	if err := json.Unmarshal(b, &spec); err != nil || spec.Image == "" {
+		return Plan{}, fmt.Errorf("detect: %s must be {\"image\": \"name:tag\"}", ImageFile)
+	}
+	return Plan{Kind: Image, Image: spec.Image, Reason: "container image " + spec.Image}, nil
 }

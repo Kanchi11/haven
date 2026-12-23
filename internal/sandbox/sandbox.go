@@ -59,6 +59,21 @@ type Config struct {
 	RootBase string
 	// Cgroup, if set, is a cgroup v2 folder the process starts in.
 	Cgroup string
+	// Rootfs, if set, is an unpacked container image that becomes the whole
+	// root filesystem (read-only) instead of the host's system folders.
+	Rootfs string
+	// Mounts are extra folders, mounted at a different path inside (an
+	// image app's data folder at /data).
+	Mounts []Mount
+	// NewNet gives the copy its own network namespace (see Net); the app
+	// starts only after Proceed.
+	NewNet bool
+}
+
+// Mount puts Src at Dst inside the sandbox.
+type Mount struct {
+	Src, Dst string
+	ReadOnly bool
 }
 
 type spec struct {
@@ -91,8 +106,18 @@ func Command(cfg Config, dir string, argv []string, env []string) (*exec.Cmd, er
 		return nil, err
 	}
 	cmd := &exec.Cmd{Path: self, Args: []string{InitName}, Env: []string{specEnv + "=" + string(sp)}}
+	flags := uintptr(syscall.CLONE_NEWPID | syscall.CLONE_NEWNS | syscall.CLONE_NEWUTS | syscall.CLONE_NEWIPC)
+	if cfg.NewNet {
+		flags |= syscall.CLONE_NEWNET
+		r, w, err := os.Pipe()
+		if err != nil {
+			return nil, err
+		}
+		cmd.ExtraFiles = []*os.File{r} // fd 3 in the init: one byte means go
+		waiting.Store(cmd, w)
+	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{
-		Cloneflags: syscall.CLONE_NEWPID | syscall.CLONE_NEWNS | syscall.CLONE_NEWUTS | syscall.CLONE_NEWIPC,
+		Cloneflags: flags,
 		Setpgid:    true,
 		// Not Pdeathsig: in Go it fires when the starting thread exits,
 		// which can happen at any time. A restarted agent reaps what an
@@ -113,6 +138,17 @@ func Release(cmd *exec.Cmd) {
 	if a := cmd.SysProcAttr; a != nil && a.UseCgroupFD {
 		syscall.Close(a.CgroupFD)
 		a.UseCgroupFD = false
+	}
+	for _, f := range cmd.ExtraFiles {
+		f.Close() // the init has its own copy
+	}
+	cmd.ExtraFiles = nil
+}
+
+// Abandon releases a NewNet command that will never Proceed.
+func Abandon(cmd *exec.Cmd) {
+	if w, ok := waiting.LoadAndDelete(cmd); ok {
+		w.(*os.File).Close()
 	}
 }
 
@@ -146,6 +182,14 @@ func initMain() (int, error) {
 	}
 	if err := syscall.Sethostname([]byte(sp.Hostname)); err != nil {
 		return 0, fmt.Errorf("hostname: %w", err)
+	}
+	if sp.NewNet { // wait until the agent has wired the network
+		go_ := os.NewFile(3, "go")
+		b := make([]byte, 1)
+		if n, _ := go_.Read(b); n != 1 {
+			return 0, errors.New("the network was not set up")
+		}
+		go_.Close()
 	}
 	// No program started from here can gain privileges (setuid bits, file
 	// capabilities). Inherited by the app.
@@ -206,6 +250,9 @@ func buildRoot(sp spec) error {
 		return fmt.Errorf("make mounts private: %w", err)
 	}
 	root := sp.RootBase
+	if sp.Rootfs != "" {
+		return imageRoot(sp, root)
+	}
 	if err := syscall.Mount("tmpfs", root, "tmpfs", syscall.MS_NOSUID|syscall.MS_NODEV, "mode=0755,size=16m"); err != nil {
 		return fmt.Errorf("root tmpfs: %w", err)
 	}
@@ -266,21 +313,64 @@ func buildRoot(sp spec) error {
 	if err := syscall.Mount("proc", root+"/proc", "proc", syscall.MS_NOSUID|syscall.MS_NODEV|syscall.MS_NOEXEC, ""); err != nil {
 		return fmt.Errorf("proc: %w", err)
 	}
-	old := root + "/.old"
-	if err := os.Mkdir(old, 0o700); err != nil {
+	return enter(root)
+}
+
+// imageRoot makes an unpacked image the root: read-only, with a private
+// /tmp, /dev and /proc, and the extra mounts (its data folder).
+func imageRoot(sp spec, root string) error {
+	if err := bind(sp.Rootfs, root, true); err != nil {
 		return err
 	}
-	if err := syscall.PivotRoot(root, old); err != nil {
+	if err := syscall.Mount("tmpfs", root+"/tmp", "tmpfs", syscall.MS_NOSUID|syscall.MS_NODEV, "mode=1777,size=256m"); err != nil {
+		return fmt.Errorf("tmp: %w", err)
+	}
+	if err := makeDev(root + "/dev"); err != nil {
+		return err
+	}
+	if err := syscall.Mount("proc", root+"/proc", "proc", syscall.MS_NOSUID|syscall.MS_NODEV|syscall.MS_NOEXEC, ""); err != nil {
+		return fmt.Errorf("proc: %w", err)
+	}
+	for _, m := range sp.Mounts {
+		if err := bindAt(m.Src, root+m.Dst, m.ReadOnly); err != nil {
+			return err
+		}
+	}
+	return enter(root)
+}
+
+// bindAt is bind into a mount point that must already exist (an image's
+// read-only root cannot grow new folders).
+func bindAt(src, dst string, ro bool) error {
+	if fi, err := os.Stat(dst); err != nil || !fi.IsDir() {
+		return fmt.Errorf("mount point %s missing in the image", dst)
+	}
+	if err := syscall.Mount(src, dst, "", syscall.MS_BIND|syscall.MS_REC, ""); err != nil {
+		return fmt.Errorf("bind %s: %w", src, err)
+	}
+	flags := uintptr(syscall.MS_BIND | syscall.MS_REMOUNT | syscall.MS_NOSUID | syscall.MS_NODEV)
+	if ro {
+		flags |= syscall.MS_RDONLY
+	}
+	return syscall.Mount("", dst, "", flags, "")
+}
+
+// enter makes root the process's root and drops the host's from view. It
+// uses pivot_root(".", ".") as runc does: no folder is needed inside the new
+// root to hold the old one, so a read-only root works.
+func enter(root string) error {
+	if err := os.Chdir(root); err != nil {
+		return err
+	}
+	if err := syscall.PivotRoot(".", "."); err != nil {
 		return fmt.Errorf("pivot_root: %w", err)
 	}
-	if err := os.Chdir("/"); err != nil {
-		return err
-	}
-	// The host's root is gone from view.
-	if err := syscall.Unmount("/.old", syscall.MNT_DETACH); err != nil {
+	// The old root is now stacked on top of the new one; detaching it
+	// leaves only the new root.
+	if err := syscall.Unmount(".", syscall.MNT_DETACH); err != nil {
 		return fmt.Errorf("drop old root: %w", err)
 	}
-	return os.Remove("/.old")
+	return os.Chdir("/")
 }
 
 // bind mounts src at dst; read-only binds are also nosuid and nodev.

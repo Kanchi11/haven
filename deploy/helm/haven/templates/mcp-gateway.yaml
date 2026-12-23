@@ -1,0 +1,56 @@
+{{- if .Values.mcpGateway.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "haven.fullname" . }}-mcp-policy
+  labels: {{- include "haven.labels" . | nindent 4 }}
+data:
+  gateway.policy: {{ .Values.mcpGateway.policy | quote }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "haven.fullname" . }}-mcp-gateway
+  labels: {{- include "haven.labels" . | nindent 4 }}
+spec:
+  selector: {{- include "haven.selector" . | nindent 4 }}
+    app.kubernetes.io/component: mcp-gateway
+  ports: [{name: http, port: 8070, targetPort: 8070}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "haven.fullname" . }}-mcp-gateway
+  labels: {{- include "haven.labels" . | nindent 4 }}
+    app.kubernetes.io/component: mcp-gateway
+spec:
+  replicas: 1   # pins are kept on its own disk
+  selector:
+    matchLabels: {{- include "haven.selector" . | nindent 6 }}
+      app.kubernetes.io/component: mcp-gateway
+  template:
+    metadata:
+      labels: {{- include "haven.selector" . | nindent 8 }}
+        app.kubernetes.io/component: mcp-gateway
+      annotations:
+        checksum/policy: {{ .Values.mcpGateway.policy | sha256sum }}
+    spec:
+      securityContext: {{- include "haven.podSecurity" . | nindent 8 }}
+      containers:
+        - name: gateway
+          image: {{ include "haven.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: [/usr/local/bin/haven-mcp-gateway]
+          args: [--policy=/policy/gateway.policy, --pins=/pins/pins.json, --listen=:8070]
+          ports: [{containerPort: 8070, name: http}]
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+          securityContext: {{- include "haven.containerSecurity" . | nindent 12 }}
+          volumeMounts:
+            - {name: policy, mountPath: /policy, readOnly: true}
+            - {name: pins, mountPath: /pins}
+      volumes:
+        - name: policy
+          configMap: {name: {{ include "haven.fullname" . }}-mcp-policy}
+        - {name: pins, emptyDir: {}}
+{{- end }}

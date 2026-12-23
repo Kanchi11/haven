@@ -21,6 +21,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/Kanchi11/haven/internal/endpoints"
 	"io"
@@ -30,6 +31,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	goruntime "runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -41,6 +43,7 @@ import (
 	"github.com/Kanchi11/haven/internal/agentapi"
 	"github.com/Kanchi11/haven/internal/archive"
 	"github.com/Kanchi11/haven/internal/logstore"
+	"github.com/Kanchi11/haven/internal/oci"
 	"github.com/Kanchi11/haven/internal/runtime"
 	"github.com/Kanchi11/haven/internal/sandbox"
 )
@@ -60,6 +63,8 @@ type Config struct {
 	Log          *slog.Logger
 	// Isolate runs builds and apps in sandboxes (M6; Linux, as root).
 	Isolate bool
+	// Registry pulls container images (default: public registries over HTTPS).
+	Registry *oci.Client
 	// Hide lists folders under visible system folders that sandboxes must
 	// not see, such as /etc/haven.
 	Hide []string
@@ -80,6 +85,9 @@ func (c *Config) defaults() {
 	}
 	if c.StartTimeout == 0 {
 		c.StartTimeout = 60 * time.Second
+	}
+	if c.Registry == nil {
+		c.Registry = &oci.Client{HTTP: &http.Client{Timeout: 10 * time.Minute}}
 	}
 	if c.MaxLine == 0 {
 		c.MaxLine = 16 << 10
@@ -104,7 +112,8 @@ type Agent struct {
 	beat        chan struct{}   // an app changed state: report it now, not at the next tick
 	cps         *endpoints.List // control planes: only the leader answers
 
-	iso *isolation // nil: apps run as plain processes
+	iso   *isolation   // nil: apps run as plain processes
+	slots map[int]bool // network slots in use (sandbox.NetFor), under mu
 
 	mu      sync.Mutex
 	insts   map[string]*instance
@@ -421,9 +430,14 @@ func (a *Agent) supervise(ctx context.Context, in *instance) {
 	}
 
 	var dir string
+	var img oci.Image
 	for attempt := 0; ; attempt++ {
 		var err error
-		dir, err = a.prepare(ctx, asg)
+		if asg.Image != "" {
+			img, err = a.pullImage(ctx, asg)
+		} else {
+			dir, err = a.prepare(ctx, asg)
+		}
 		if err == nil {
 			break
 		}
@@ -451,8 +465,61 @@ func (a *Agent) supervise(ctx context.Context, in *instance) {
 			"HAVEN_NODE="+a.cfg.Name, "HAVEN_INSTANCE="+asg.ID)
 		system("starting release %s on port %d", asg.Release, port)
 		spec := runtime.Spec{Dir: dir, Command: asg.Start, Port: port, Env: env, Log: stdout, Stderr: stderr}
+		if asg.Image != "" {
+			// The image's own command, environment and folder; the data
+			// folder appears at /data inside it.
+			spec.Argv, spec.Dir = img.Config.Argv(), img.Config.Config.WorkingDir
+			if spec.Dir == "" {
+				spec.Dir = "/"
+			}
+			spec.Env = append(append(append([]string{}, img.Config.Config.Env...), asg.Env...),
+				"HAVEN_DATA_DIR=/data", "HAVEN_SQLITE_PATH=/data/app.db", "HAVEN_NODE="+a.cfg.Name, "HAVEN_INSTANCE="+asg.ID)
+		}
 		unlimit := func() int { return 0 }
-		if a.iso != nil && asg.Start != "" {
+		if a.iso != nil && asg.Image != "" {
+			spec.Sandbox, err = a.iso.forImage(asg.App, img.Rootfs, data)
+			if err == nil {
+				unlimit, err = a.iso.limit(spec.Sandbox, asg.ID, sandbox.Limits{MemoryMB: asg.MemoryMB, PIDs: 512})
+			}
+			if err != nil {
+				in.set(func(s *agentapi.InstanceStatus) { s.State, s.Error = agentapi.Failed, err.Error() })
+				system("cannot isolate the app: %v", err)
+				return
+			}
+			// Its own network: it listens on its own port (the image's, or
+			// 8080) and the host's port forwards to it.
+			slot, serr := a.netSlot()
+			if serr != nil {
+				unlimit()
+				in.set(func(s *agentapi.InstanceStatus) { s.State, s.Error = agentapi.Failed, serr.Error() })
+				system("cannot give the app a network: %v", serr)
+				return
+			}
+			nw := sandbox.NetFor(slot)
+			inner := imagePort(img.Config)
+			spec.Sandbox.NewNet, spec.InnerPort, spec.Setup = true, inner, nw.Setup
+			var fwd *forwarder
+			limitDone := unlimit
+			unlimit = func() int {
+				if fwd != nil {
+					fwd.Close()
+				}
+				nw.Remove()
+				a.freeSlot(slot)
+				return limitDone()
+			}
+			startFwd := func() error {
+				var ferr error
+				fwd, ferr = forward(port, fmt.Sprintf("%s:%d", nw.IP, inner))
+				return ferr
+			}
+			spec.Setup = func(pid int) error {
+				if err := nw.Setup(pid); err != nil {
+					return err
+				}
+				return startFwd()
+			}
+		} else if a.iso != nil && asg.Start != "" {
 			spec.Sandbox, err = a.iso.forRun(asg.App, dir, data)
 			if err == nil {
 				unlimit, err = a.iso.limit(spec.Sandbox, asg.ID, sandbox.Limits{MemoryMB: asg.MemoryMB, PIDs: 512})
@@ -773,4 +840,35 @@ func (s *shipper) flush(ctx context.Context) {
 		s.dropped += batch.Dropped
 		s.mu.Unlock()
 	}
+}
+
+// pullImage fetches an image app's image, checking every byte against its
+// digest. Images only ever run isolated: their code is a stranger's, and
+// they expect to be the whole filesystem.
+func (a *Agent) pullImage(ctx context.Context, asg agentapi.Assignment) (oci.Image, error) {
+	if a.iso == nil {
+		return oci.Image{}, errors.New("container images need an isolated agent (haven-agent --isolate)")
+	}
+	ref, err := oci.ParseRef(asg.Image)
+	if err != nil {
+		return oci.Image{}, err
+	}
+	if ref.Digest == "" {
+		return oci.Image{}, errors.New("the image is not pinned to a digest")
+	}
+	out := logstore.NewLineWriter(a.ship.appender(asg.App, true), a.cfg.MaxLine, logstore.Stdout, asg.Release, nil)
+	defer out.Close()
+	fmt.Fprintf(out, "==> [%s] Pulling %s\n", a.cfg.Name, ref)
+	start := time.Now()
+	img, err := oci.Pull(ctx, a.cfg.Registry, ref, goruntime.GOARCH, filepath.Join(a.cfg.DataDir, "oci"))
+	if err != nil {
+		fmt.Fprintf(out, "==> [%s] Pull failed: %v\n", a.cfg.Name, err)
+		return oci.Image{}, err
+	}
+	if len(img.Config.Argv()) == 0 {
+		return oci.Image{}, errors.New("the image has no entrypoint or command")
+	}
+	fmt.Fprintf(out, "==> [%s] Image %s for linux/%s ready in %s; runs: %s\n", a.cfg.Name, img.Digest[:19], goruntime.GOARCH,
+		time.Since(start).Round(time.Millisecond), strings.Join(img.Config.Argv(), " "))
+	return img, nil
 }

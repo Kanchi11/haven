@@ -24,6 +24,7 @@ type Handler struct {
 	log      *slog.Logger
 	activity *Activity
 	waker    *waker
+	cache    *Cache
 
 	metrics  *metrics.Registry
 	requests metrics.Counter   // by host and status class
@@ -111,7 +112,28 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	r = r.WithContext(context.WithValue(r.Context(), poolKey{}, pool))
-	h.proxy.ServeHTTP(w, r)
+	if h.cache == nil {
+		h.proxy.ServeHTTP(w, r)
+		return
+	}
+	key := cacheKey(r, host, pool)
+	if key == "" {
+		h.cache.count("bypass")
+		h.proxy.ServeHTTP(w, r)
+		return
+	}
+	if h.cache.serve(w, r, key) {
+		h.cache.count("hit")
+		return
+	}
+	h.cache.count("miss")
+	limit := h.cache.MaxObject
+	if limit <= 0 {
+		limit = 1 << 20
+	}
+	cw := &capture{ResponseWriter: w, limit: limit}
+	h.proxy.ServeHTTP(cw, r)
+	h.cache.store(key, r, cw)
 }
 
 // observe records one finished request.

@@ -1,0 +1,80 @@
+{{- if and .Values.postgres.enabled (not .Values.postgres.existingSecret) }}
+{{- $name := printf "%s-db" (include "haven.fullname" .) -}}
+{{- $old := lookup "v1" "Secret" .Release.Namespace $name -}}
+{{- $pw := randAlphaNum 24 -}}
+{{- if $old }}{{ $pw = index $old.data "password" | b64dec }}{{ end }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $name }}
+  labels: {{- include "haven.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+type: Opaque
+stringData:
+  password: {{ $pw | quote }}
+  url: {{ printf "postgres://haven:%s@%s-postgres:5432/haven?sslmode=disable" $pw (include "haven.fullname" .) | quote }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "haven.fullname" . }}-postgres
+  labels: {{- include "haven.labels" . | nindent 4 }}
+spec:
+  selector: {{- include "haven.selector" . | nindent 4 }}
+    app.kubernetes.io/component: postgres
+  ports: [{name: postgres, port: 5432, targetPort: 5432}]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "haven.fullname" . }}-postgres
+  labels: {{- include "haven.labels" . | nindent 4 }}
+    app.kubernetes.io/component: postgres
+spec:
+  serviceName: {{ include "haven.fullname" . }}-postgres
+  replicas: 1
+  selector:
+    matchLabels: {{- include "haven.selector" . | nindent 6 }}
+      app.kubernetes.io/component: postgres
+  template:
+    metadata:
+      labels: {{- include "haven.selector" . | nindent 8 }}
+        app.kubernetes.io/component: postgres
+    spec:
+      securityContext: {runAsUser: 70, runAsGroup: 70, fsGroup: 70, runAsNonRoot: true, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: postgres
+          image: {{ .Values.postgres.image }}
+          env:
+            - {name: POSTGRES_USER, value: haven}
+            - {name: POSTGRES_DB, value: haven}
+            - {name: PGDATA, value: /var/lib/postgresql/data/pgdata}
+            - name: POSTGRES_PASSWORD
+              valueFrom: {secretKeyRef: {name: {{ $name }}, key: password}}
+          ports: [{containerPort: 5432, name: postgres}]
+          readinessProbe:
+            exec: {command: [pg_isready, -U, haven, -d, haven]}
+            periodSeconds: 3
+          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+          volumeMounts: [{name: data, mountPath: /var/lib/postgresql/data}]
+  volumeClaimTemplates:
+    - metadata: {name: data}
+      spec:
+        accessModes: [ReadWriteOnce]
+        {{- with .Values.postgres.storageClass }}
+        storageClassName: {{ . }}
+        {{- end }}
+        resources: {requests: {storage: {{ .Values.postgres.storage }}}}
+{{- else if and (not .Values.postgres.existingSecret) .Values.postgres.url }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ include "haven.fullname" . }}-db
+  labels: {{- include "haven.labels" . | nindent 4 }}
+type: Opaque
+stringData:
+  url: {{ .Values.postgres.url | quote }}
+{{- else if not .Values.postgres.existingSecret }}
+{{- fail "postgres: set enabled=true, url, or existingSecret" }}
+{{- end }}

@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -285,3 +286,110 @@ func TestLimits(t *testing.T) {
 		t.Errorf("%d processes under a limit of 32", started)
 	}
 }
+
+func TestOwnNetwork(t *testing.T) {
+	needRoot(t)
+	if _, err := exec.LookPath("ip"); err != nil {
+		t.Skip("no ip command")
+	}
+	if err := InstallFirewall(); err != nil {
+		t.Fatal(err)
+	}
+	defer exec.Command("nft", "delete", "table", "inet", "haven").Run()
+
+	start := func(e env, slot int, argv ...string) (*exec.Cmd, Net, *syncBuffer) {
+		t.Helper()
+		e.cfg.NewNet = true
+		cmd, err := Command(e.cfg, e.app, argv, []string{"PATH=/usr/bin:/bin", "HOME=/tmp"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := &syncBuffer{}
+		cmd.Stdout, cmd.Stderr = out, out
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		Release(cmd)
+		n := NetFor(slot)
+		if err := n.Setup(cmd.Process.Pid); err != nil {
+			Abandon(cmd)
+			cmd.Process.Kill()
+			t.Fatal(err)
+		}
+		Proceed(cmd)
+		t.Cleanup(func() { syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); cmd.Wait(); n.Remove() })
+		return cmd, n, out
+	}
+
+	// Port 80, as an unprivileged user, reachable at the copy's address.
+	// (Not http.server: it looks up the host's name before listening, and
+	// DNS is unreachable from in here, as it should be.)
+	srv, n, srvOut := start(setup(t, RunUID+20), 3, "python3", "-c", `
+import socket
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("0.0.0.0", 80)); s.listen()
+while True:
+    c, _ = s.accept(); c.recv(1024); c.sendall(b"HTTP/1.0 200 OK\r\n\r\nhi"); c.close()
+`)
+	_ = srv
+	var reached error = fmt.Errorf("never tried")
+	for range 50 {
+		c, err := net.DialTimeout("tcp", n.IP+":80", time.Second)
+		if reached = err; err == nil {
+			fmt.Fprintf(c, "GET / HTTP/1.0\r\n\r\n")
+			buf := make([]byte, 16)
+			c.SetReadDeadline(time.Now().Add(2 * time.Second))
+			k, _ := c.Read(buf)
+			c.Close()
+			if !strings.HasPrefix(string(buf[:k]), "HTTP/1.0 200") {
+				t.Errorf("reply %q", buf[:k])
+			}
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if reached != nil {
+		ns := "--net=/proc/" + fmt.Sprint(srv.Process.Pid) + "/ns/net"
+		dbg, _ := exec.Command("sh", "-c", "nsenter "+ns+" ip addr; nsenter "+ns+" ss -ltn; nsenter "+ns+" sysctl net.ipv4.ip_unprivileged_port_start; ps -ef | grep http.server | grep -v grep").CombinedOutput()
+		t.Fatalf("could not reach port 80 in the copy's network: %v\n%s\n%s", reached, srvOut, dbg)
+	}
+
+	// From inside its own network, a copy reaches nothing: not the host,
+	// not the metadata address, not the internet.
+	ln, err := net.Listen("tcp", "0.0.0.0:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	port := ln.Addr().(*net.TCPAddr).Port
+	probeNet := NetFor(4)
+	_, _, out := start(setup(t, RunUID+21), 4, "python3", "-c", fmt.Sprintf(`
+import socket
+for host in ['%s', '169.254.169.254', '1.1.1.1']:
+    s=socket.socket(); s.settimeout(2)
+    try:
+        s.connect((host,%d)); print(host,'CONNECTED')
+    except Exception as e:
+        print(host,'blocked',type(e).__name__)
+`, probeNet.HostIP, port))
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) && strings.Count(out.String(), "\n") < 3 {
+		time.Sleep(100 * time.Millisecond)
+	}
+	if strings.Contains(out.String(), "CONNECTED") || strings.Count(out.String(), "blocked") != 3 {
+		t.Errorf("a copy with its own network reached out:\n%s", out)
+	}
+}
+
+// syncBuffer is a bytes.Buffer safe to read while a process writes to it.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+func (s *syncBuffer) String() string { s.mu.Lock(); defer s.mu.Unlock(); return s.b.String() }

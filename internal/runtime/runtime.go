@@ -44,6 +44,16 @@ type Spec struct {
 	Log     io.Writer // stdout (and stderr, unless Stderr is set); nil discards
 	Stderr  io.Writer
 	Sandbox *sandbox.Config // nil: an ordinary process
+	// Argv, if set, is run as it is instead of Command through a shell (a
+	// container image's entrypoint and command).
+	Argv []string
+	// InnerPort, if set, is the PORT the app is told: with a network of its
+	// own (Sandbox.NewNet) it listens there, and the caller forwards Port
+	// to it.
+	InnerPort int
+	// Setup runs after a NewNet sandbox has started and before its app
+	// does: it wires the copy's network.
+	Setup func(pid int) error
 }
 
 // Start launches an instance. It does not wait for the app to be ready; use
@@ -55,7 +65,7 @@ func Start(spec Spec) (Instance, error) {
 	if spec.Log == nil {
 		spec.Log = io.Discard
 	}
-	if spec.Command == "" {
+	if spec.Command == "" && len(spec.Argv) == 0 {
 		return startStatic(spec)
 	}
 	return startProcess(spec)
@@ -85,7 +95,14 @@ type process struct {
 
 func startProcess(spec Spec) (*process, error) {
 	argv := []string{"/bin/sh", "-c", spec.Command}
-	env := append([]string{fmt.Sprintf("PORT=%d", spec.Port)}, spec.Env...)
+	if len(spec.Argv) > 0 {
+		argv = spec.Argv
+	}
+	port := spec.Port
+	if spec.InnerPort != 0 {
+		port = spec.InnerPort
+	}
+	env := append([]string{fmt.Sprintf("PORT=%d", port)}, spec.Env...)
 	cmd, err := command(spec.Sandbox, spec.Dir, argv, env)
 	if err != nil {
 		return nil, err
@@ -100,7 +117,20 @@ func startProcess(spec Spec) (*process, error) {
 	err = cmd.Start()
 	sandbox.Release(cmd)
 	if err != nil {
+		sandbox.Abandon(cmd)
 		return nil, fmt.Errorf("runtime: start: %w", err)
+	}
+	if spec.Sandbox != nil && spec.Sandbox.NewNet {
+		if spec.Setup != nil {
+			err = spec.Setup(cmd.Process.Pid)
+		}
+		if err != nil {
+			sandbox.Abandon(cmd) // the init exits without starting the app
+			syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			cmd.Wait()
+			return nil, fmt.Errorf("runtime: %w", err)
+		}
+		sandbox.Proceed(cmd)
 	}
 	p := &process{cmd: cmd, port: spec.Port, done: make(chan struct{})}
 	go func() {
@@ -269,6 +299,9 @@ func command(sb *sandbox.Config, dir string, argv, extra []string) (*exec.Cmd, e
 		cmd.Env = Env(extra...)
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		return cmd, nil
+	}
+	if sb.Rootfs != "" { // an image brings its own environment, in extra
+		return sandbox.Command(*sb, dir, argv, extra)
 	}
 	// Inside, the agent's own HOME and TMPDIR do not exist.
 	env := []string{"PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/tmp", "TMPDIR=/tmp", "LANG=C.UTF-8", "USER=" + sb.Hostname,

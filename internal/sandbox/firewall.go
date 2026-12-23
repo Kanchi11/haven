@@ -45,6 +45,18 @@ func Ruleset() string {
 		meta skuid ` + run + ` meta l4proto tcp reject with tcp reset
 		meta skuid ` + run + ` reject with icmpx type admin-prohibited
 	}
+	# copies with their own network (veth hvN): they may answer, never start
+	# a connection to the host, the metadata address or anywhere else
+	chain copies_in {
+		type filter hook input priority 0; policy accept;
+		iifname "hv*" ct state established,related accept
+		iifname "hv*" drop
+	}
+	chain copies_fwd {
+		type filter hook forward priority 0; policy accept;
+		iifname "hv*" drop
+		oifname "hv*" drop
+	}
 }
 `
 }

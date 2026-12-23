@@ -100,16 +100,56 @@ jobs:
           retention-days: 7
 
   image:
-    name: Router image
+    name: Container images
     runs-on: ubuntu-latest
     needs: test
     steps:
       - uses: actions/checkout@v4
       - name: Build router image
         run: docker build -f deploy/router.Dockerfile -t haven-router:ci .
+      - name: Build the all-in-one image
+        run: docker build -f deploy/haven.Dockerfile -t haven:ci .
+
+  kubernetes:
+    name: Kubernetes (Helm chart on kind, failover smoke test)
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: azure/setup-helm@v4
+      - name: Lint the chart
+        run: |
+          helm lint deploy/helm/haven
+          helm template t deploy/helm/haven --set agent.isolate=true --set mcpGateway.enabled=true > /dev/null
+      - uses: helm/kind-action@v1
+        with:
+          cluster_name: haven
+      - name: Build and load the image
+        run: |
+          docker build -f deploy/haven.Dockerfile -t haven:ci .
+          kind load docker-image haven:ci --name haven
+      - name: Install
+        run: |
+          helm install haven deploy/helm/haven --wait --timeout 6m \
+            --set image.repository=haven --set image.tag=ci --set image.pullPolicy=Never \
+            --set devLogin=true --set controlPlane.replicas=2
+      - name: Smoke test (deploy, route, kill the leader, deploy again)
+        run: |
+          go build -o /usr/local/bin/haven ./cmd/haven
+          deploy/helm/smoke.sh
+      - name: Show the cluster
+        if: failure()
+        run: |
+          kubectl get pods -o wide
+          kubectl describe pods | tail -n 80
+          kubectl logs -l app.kubernetes.io/component=control-plane --tail=80 --prefix
+          kubectl logs -l app.kubernetes.io/component=agent --tail=80 --prefix
 
   infra:
-    name: Infrastructure (Terraform format and validate, shell scripts)
+    name: Infrastructure (Terraform format and validate for both stacks, shell scripts)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -118,7 +158,9 @@ jobs:
         run: terraform fmt -check -recursive -diff infra
       - name: Validate
         run: |
-          terraform -chdir=infra/aws init -backend=false -input=false
-          terraform -chdir=infra/aws validate
+          for stack in infra/aws infra/aws-ha; do
+            terraform -chdir=$stack init -backend=false -input=false
+            terraform -chdir=$stack validate
+          done
       - name: Shell scripts
-        run: shellcheck -S warning infra/aws/files/deploy.sh
+        run: shellcheck -S warning infra/aws/files/deploy.sh deploy/helm/smoke.sh

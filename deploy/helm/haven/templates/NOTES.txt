@@ -1,0 +1,13 @@
+Haven is starting in {{ .Release.Namespace }}.
+
+  Control plane: {{ include "haven.cpURL" . }} (one leader; standbys are not Ready)
+  Router:        service {{ include "haven.fullname" . }}-router, apps at <app>.{{ .Values.domain }}
+
+Watch it come up:
+  kubectl -n {{ .Release.Namespace }} get pods -l app.kubernetes.io/instance={{ .Release.Name }}
+{{- if .Values.devLogin }}
+
+Dev sign-in is ON. Use it on a throwaway cluster only:
+  kubectl -n {{ .Release.Namespace }} port-forward deploy/{{ include "haven.fullname" . }}-control-plane 8090
+  HAVEN_SERVER=http://127.0.0.1:8090 haven login --dev you@example.com
+{{- end }}

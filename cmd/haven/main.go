@@ -9,7 +9,9 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/Kanchi11/haven/internal/detect"
 	"github.com/Kanchi11/haven/internal/endpoints"
+	"github.com/Kanchi11/haven/internal/oci"
 	"io"
 	"net/http"
 	"os"
@@ -32,6 +34,7 @@ Usage:
   haven logout                          sign out of this machine
   haven whoami                          who you are signed in as
   haven deploy [folder] [--name NAME]   deploy an app (default: this folder)
+  haven deploy --image REF --name APP   deploy a container image (it must listen on $PORT)
   haven apps                            list the apps you can see
   haven share APP WHO [--role ROLE]     give access; ROLE is viewer (default), editor or owner
   haven unshare APP WHO                 take access away
@@ -178,6 +181,7 @@ func (c *cli) deploy(args []string) error {
 	fs := flag.NewFlagSet("deploy", flag.ContinueOnError)
 	fs.SetOutput(c.err)
 	name := fs.String("name", "", "app name (default: the folder's name)")
+	image := fs.String("image", "", "deploy a container image (such as nginx:1.27) instead of a folder; it must listen on $PORT")
 	// Accept the folder before or after flags: "haven deploy . --name x".
 	var dir string
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
@@ -188,6 +192,29 @@ func (c *cli) deploy(args []string) error {
 	}
 	if dir == "" {
 		dir = fs.Arg(0)
+	}
+	if *image != "" {
+		if dir != "" {
+			return errors.New("give either a folder or --image, not both")
+		}
+		if _, err := oci.ParseRef(*image); err != nil {
+			return err
+		}
+		if *name == "" {
+			return errors.New("an image deploy needs --name")
+		}
+		// A folder holding only the image reference: the control plane
+		// pins it to a digest, and nodes pull and run it isolated.
+		tmp, err := os.MkdirTemp("", "haven-image-")
+		if err != nil {
+			return err
+		}
+		defer os.RemoveAll(tmp)
+		spec, _ := json.Marshal(map[string]string{"image": *image})
+		if err := os.WriteFile(filepath.Join(tmp, detect.ImageFile), spec, 0o644); err != nil {
+			return err
+		}
+		dir = tmp
 	}
 	if dir == "" {
 		dir = "."

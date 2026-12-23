@@ -1,0 +1,94 @@
+#cloud-config
+# One machine of the group: a control plane (standing by unless it holds the
+# lease), a router and an agent, all from one release.
+package_update: true
+packages: [python3, python3-venv, python3-pip, nodejs, npm, curl, jq, nftables]
+
+users:
+  - name: haven
+    system: true
+    shell: /usr/sbin/nologin
+    homedir: /var/lib/haven
+
+write_files:
+  - path: /usr/local/sbin/haven-boot
+    permissions: "0755"
+    content: |
+      #!/bin/bash
+      # Installs the release and the shared keys, then starts Haven.
+      set -euo pipefail
+      export PATH=/snap/bin:/usr/bin:/bin
+      region=${region}
+      sha=${release_sha}
+      tmp=$(mktemp -d)
+      aws s3 cp --only-show-errors --region "$region" "s3://${bucket}/releases/$sha.tar.gz" "$tmp/r.tgz"
+      aws s3 cp --only-show-errors --region "$region" "s3://${bucket}/releases/$sha.sha256" "$tmp/r.sha256"
+      echo "$(tr -d ' \n' < "$tmp/r.sha256")  $tmp/r.tgz" | sha256sum -c --quiet -
+      mkdir -p "/opt/haven/releases/$sha"
+      tar -xzf "$tmp/r.tgz" -C "/opt/haven/releases/$sha"
+      ln -sfn "/opt/haven/releases/$sha" /opt/haven/current
+      get() { aws ssm get-parameter --region "$region" --with-decryption --name "$1" --query Parameter.Value --output text; }
+      umask 077
+      mkdir -p /var/lib/haven/cp /var/lib/haven/agent /etc/haven
+      get /haven-ha/secrets-json > /var/lib/haven/cp/secrets.json
+      echo "HAVEN_POSTGRES=$(get /haven-ha/postgres-url)" > /etc/haven/db.env
+      token=$(curl -sf -X PUT -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' http://169.254.169.254/latest/api/token)
+      ip=$(curl -sf -H "X-aws-ec2-metadata-token: $token" http://169.254.169.254/latest/meta-data/local-ipv4)
+      id=$(curl -sf -H "X-aws-ec2-metadata-token: $token" http://169.254.169.254/latest/meta-data/instance-id)
+      printf 'NODE_IP=%s\nNODE_NAME=%s\n' "$ip" "$id" > /etc/haven/node.env
+      chown -R haven:haven /var/lib/haven
+      chmod 0644 /etc/haven/node.env
+      chown haven /etc/haven/db.env
+      rm -rf "$tmp"
+      systemctl start havend haven-router haven-agent
+
+  - path: /etc/systemd/system/havend.service
+    content: |
+      [Unit]
+      Description=Haven control plane (leads or stands by)
+      After=network-online.target
+      [Service]
+      User=haven
+      EnvironmentFile=/etc/haven/db.env
+      ExecStart=/opt/haven/current/bin/havend --listen 0.0.0.0:8090 --data /var/lib/haven/cp --domain ${domain} --public-port 80
+      Restart=always
+      RestartSec=2
+      NoNewPrivileges=yes
+      ProtectSystem=strict
+      ReadWritePaths=/var/lib/haven
+      PrivateTmp=yes
+
+  - path: /etc/systemd/system/haven-router.service
+    content: |
+      [Unit]
+      Description=Haven router
+      After=network-online.target
+      [Service]
+      User=haven
+      ExecStart=/opt/haven/current/bin/router --listen :8080 --admin :8081 --control-plane ${cp_url} --data /var/lib/haven/cp --domain ${domain} --public-port 80 --trust-proxy --console-dir /opt/haven/current/web
+      Restart=always
+      RestartSec=2
+      NoNewPrivileges=yes
+      ProtectSystem=strict
+      ReadOnlyPaths=/var/lib/haven
+      PrivateTmp=yes
+
+  - path: /etc/systemd/system/haven-agent.service
+    content: |
+      [Unit]
+      Description=Haven node agent
+      After=network-online.target
+      [Service]
+      User=root
+      Environment=HOME=/var/lib/haven
+      EnvironmentFile=/etc/haven/node.env
+      ExecStart=/bin/sh -c 'exec /opt/haven/current/bin/haven-agent --name "$NODE_NAME" --addr "$NODE_IP" --control-plane ${cp_url} --control-plane-data /var/lib/haven/cp --data /var/lib/haven/agent --capacity-mb 1400 --isolate --hide /etc/haven'
+      Delegate=yes
+      Restart=always
+      RestartSec=2
+      NoNewPrivileges=yes
+
+runcmd:
+  - snap install aws-cli --classic
+  - systemctl daemon-reload
+  - /usr/local/sbin/haven-boot

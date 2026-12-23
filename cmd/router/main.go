@@ -43,6 +43,7 @@ func main() {
 	home, _ := os.UserHomeDir()
 	data := flag.String("data", filepath.Join(home, ".haven"), "the control plane's data folder (for its shared secrets)")
 	domain := flag.String("domain", "localhost", "apps are served at <app>.<domain>; sign-in at login.<domain>")
+	cacheMB := flag.Int("cache-mb", 64, "memory for the shared HTTP cache, in MiB (0: no cache)")
 	publicPort := flag.Int("public-port", 0, "port in public URLs (default: the --listen port)")
 	https := flag.Bool("https", false, "public URLs use https (TLS terminated in front of the router)")
 	devLogin := flag.Bool("dev-login", false, "allow password-less sign-in (your own machine only)")
@@ -59,7 +60,7 @@ func main() {
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	opts := options{listen: *listen, admin: *admin, controlPlane: *controlPlane, routes: routes, data: *data,
 		domain: *domain, publicPort: *publicPort, https: *https, devLogin: *devLogin, trustProxy: *trustProxy,
-		issuer: *issuer, clientID: *clientID, clientSecret: os.Getenv("HAVEN_OIDC_CLIENT_SECRET"), consoleDir: *consoleDir, rate: *rate, burst: *burst}
+		issuer: *issuer, clientID: *clientID, clientSecret: os.Getenv("HAVEN_OIDC_CLIENT_SECRET"), consoleDir: *consoleDir, rate: *rate, burst: *burst, cacheMB: *cacheMB}
 	if err := run(opts, log); err != nil {
 		log.Error("router stopped", "err", err)
 		os.Exit(1)
@@ -71,7 +72,7 @@ type options struct {
 	routes                      []string
 	data, domain                string
 	trustProxy                  bool
-	publicPort                  int
+	publicPort, cacheMB         int
 	https, devLogin             bool
 	issuer, clientID            string
 	clientSecret                string // from HAVEN_OIDC_CLIENT_SECRET, never a flag (flags show in ps)
@@ -101,6 +102,9 @@ func run(o options, log *slog.Logger) error {
 	}
 
 	proxyHandler := router.NewHandler(table, log)
+	if o.cacheMB > 0 {
+		proxyHandler.EnableCache(router.NewCache(int64(o.cacheMB) << 20))
+	}
 	var handler http.Handler = proxyHandler
 	activity := router.NewActivity()
 	var gate *router.Gate

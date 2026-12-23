@@ -20,6 +20,14 @@ type Config struct {
 	Hostname                 string
 	Writable, ReadOnly, Hide []string
 	RootBase, Cgroup         string
+	Rootfs                   string
+	Mounts                   []Mount
+	NewNet                   bool
+}
+
+type Mount struct {
+	Src, Dst string
+	ReadOnly bool
 }
 
 type Limits struct{ MemoryMB, PIDs, CPUWeight int }
@@ -37,3 +45,16 @@ func OOMKills(string) int                                           { return 0 }
 func Remove(string) error                                           { return nil }
 func Release(*exec.Cmd)                                             {}
 func Command(Config, string, []string, []string) (*exec.Cmd, error) { return nil, ErrUnsupported }
+
+type Net struct {
+	Slot               int
+	HostIf, HostIP, IP string
+}
+
+const MaxNetSlots = 1 << 14
+
+func NetFor(slot int) Net                  { return Net{Slot: slot} }
+func (n Net) Setup(int) error              { return ErrUnsupported }
+func (n Net) Remove()                      {}
+func Proceed(interface{ String() string }) {}
+func Abandon(*exec.Cmd)                    {}

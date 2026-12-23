@@ -139,3 +139,17 @@ func (iso *isolation) limit(cfg *sandbox.Config, name string, l sandbox.Limits) 
 		return n
 	}, nil
 }
+
+// forImage returns the sandbox for an image app: the image as its whole,
+// read-only root, and its data folder at /data.
+func (iso *isolation) forImage(app, rootfs, data string) (*sandbox.Config, error) {
+	k, err := iso.index(app)
+	if err != nil {
+		return nil, err
+	}
+	if err := chown(data, sandbox.RunUID+k, sandbox.RunUID+k); err != nil {
+		return nil, err
+	}
+	return &sandbox.Config{UID: sandbox.RunUID + k, GID: sandbox.RunUID + k, Hostname: app, Rootfs: rootfs,
+		Mounts: []sandbox.Mount{{Src: data, Dst: "/data"}}, RootBase: iso.rootBase}, nil
+}

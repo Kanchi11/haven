@@ -18,5 +18,9 @@ Each significant decision gets a short record: the context, the options consider
 | [0012](0012-metrics-slos-and-alerts.md) | Request metrics, SLOs and burn-rate alerts | accepted |
 | [0013](0013-running-on-aws.md) | Running Haven on AWS | accepted |
 | [0014](0014-app-isolation.md) | Isolating untrusted apps | accepted |
+| [0015](0015-container-images.md) | Running container images | accepted |
+| [0016](0016-deploy-queue-and-edge-cache.md) | A durable deploy queue, and a cache at the edge | accepted |
+| [0017](0017-mcp-gateway.md) | An MCP gateway with a policy language | accepted |
+| [0018](0018-kubernetes-and-ha-aws.md) | Kubernetes, and a highly available AWS stack | accepted |
 
 Template: copy `0001`, keep the headings (Context, Options, Decision, Consequences).
