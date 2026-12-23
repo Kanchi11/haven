@@ -38,13 +38,18 @@ haven deploy examples/notes --name notes
 kubectl -n "$NS" port-forward "svc/$REL-router" 8080:80 >/dev/null 2>&1 &
 PF="$PF $!"
 sleep 3
-# The app is private: the router must know it (a sign-in redirect), and must
-# not know a made-up app (404). Both answers come from the routing table
-# the router took from the control plane.
+# The app is private, so the router answers every name with a sign-in
+# redirect (it never tells a stranger which apps exist). Its admin port says
+# which names it knows, from the routing table it took from the control plane.
 code=$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: notes.haven.localtest.me' http://127.0.0.1:8080/)
-case "$code" in 302|303|401) echo "router knows notes ($code)";; *) echo "notes: unexpected $code" >&2; exit 1;; esac
-code=$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: nothing.haven.localtest.me' http://127.0.0.1:8080/)
-[ "$code" = 404 ] || { echo "unknown app: $code, want 404" >&2; exit 1; }
+case "$code" in 302|303|401) echo "router asks strangers to sign in ($code)";; *) echo "notes: unexpected $code" >&2; exit 1;; esac
+kubectl -n "$NS" port-forward "deploy/$REL-router" 8081:8081 >/dev/null 2>&1 &
+PF="$PF $!"
+sleep 3
+known() { curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:8081/tls-allow?domain=$1.haven.localtest.me"; }
+[ "$(known notes)" = 200 ] || { echo "the router does not know notes: $(known notes)" >&2; exit 1; }
+[ "$(known nothing)" = 403 ] || { echo "the router knows a made-up app: $(known nothing)" >&2; exit 1; }
+echo "router's table: notes known, made-up app unknown"
 
 echo "killing the leader $first"
 kubectl -n "$NS" delete pod "$first" --wait=false
