@@ -40,6 +40,7 @@ http://{{ include "haven.fullname" . }}-control-plane:8090
 runAsNonRoot: true
 runAsUser: 10001
 runAsGroup: 10001
+fsGroup: 10001   # mounted keys are group-readable by this group
 seccompProfile: {type: RuntimeDefault}
 {{- end -}}
 

@@ -17,7 +17,9 @@ metadata:
 spec:
   replicas: {{ .Values.controlPlane.replicas }}
   # Standbys are never Ready, by design: count only the leader as needed,
-  # so rollouts (and helm --wait) do not wait for standbys to be Ready.
+  # so rollouts do not wait for them. (Helm 4's --wait waits for every
+  # replica, so it cannot finish here: wait for the leader instead, as
+  # deploy/helm/smoke.sh does.)
   strategy:
     type: RollingUpdate
     rollingUpdate:
@@ -77,4 +79,4 @@ spec:
         - {name: data, emptyDir: {}}   # state and artifacts live in Postgres
         - {name: tmp, emptyDir: {}}
         - name: keys
-          secret: {secretName: {{ include "haven.fullname" . }}-keys, defaultMode: 0400}
+          secret: {secretName: {{ include "haven.fullname" . }}-keys, defaultMode: 0440}

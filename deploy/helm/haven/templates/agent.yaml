@@ -54,6 +54,6 @@ spec:
             - {name: tmp, mountPath: /tmp}
       volumes:
         - name: keys
-          secret: {secretName: {{ include "haven.fullname" . }}-keys, defaultMode: 0400}
+          secret: {secretName: {{ include "haven.fullname" . }}-keys, defaultMode: 0440}
         - {name: work, emptyDir: {}}
         - {name: tmp, emptyDir: {}}

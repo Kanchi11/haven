@@ -133,9 +133,12 @@ jobs:
           kind load docker-image haven:ci --name haven
       - name: Install
         run: |
-          helm install haven deploy/helm/haven --wait --timeout 6m \
+          helm install haven deploy/helm/haven \
             --set image.repository=haven --set image.tag=ci --set image.pullPolicy=Never \
             --set devLogin=true --set controlPlane.replicas=2
+          kubectl rollout status statefulset/haven-postgres --timeout=4m
+          kubectl rollout status daemonset/haven-agent --timeout=4m
+          kubectl rollout status deployment/haven-router --timeout=4m
       - name: Smoke test (deploy, route, kill the leader, deploy again)
         run: |
           go build -o /usr/local/bin/haven ./cmd/haven

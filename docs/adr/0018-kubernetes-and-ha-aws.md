@@ -11,7 +11,7 @@ Haven runs live on one EC2 machine (ADR 0013), which is cheap and inside the fre
 
 **A Helm chart** (`deploy/helm/haven`) and one container image with every program (`deploy/haven.Dockerfile`):
 
-- The control plane is a Deployment of two or more. Only the leader listens (ADR 0009), so only the leader passes the readiness probe, and the Service sends every request to whichever pod leads. Rollouts count only the leader as needed, so they do not wait for standbys that are never Ready by design. Standbys prefer other nodes.
+- The control plane is a Deployment of two or more. Only the leader listens (ADR 0009), so only the leader passes the readiness probe, and the Service sends every request to whichever pod leads. Rollouts count only the leader as needed, so they do not wait for standbys that are never Ready by design; for the same reason `helm install --wait` (Helm 4 waits for every replica) cannot finish, and installs wait for the leader instead. Standbys prefer other nodes.
 - Routers are a Deployment behind a Service; agents are a DaemonSet, one per node, registering the pod's address so routers on any node reach the apps.
 - State, the deploy queue and artifacts live in Postgres, so control-plane pods keep nothing on disk. The chart can run a single Postgres or use a managed one.
 - The platform's keys are made once by the chart and kept across upgrades and uninstalls (losing the master key loses every app secret).
