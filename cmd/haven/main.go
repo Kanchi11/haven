@@ -43,6 +43,7 @@ Usage:
   haven share APP WHO [--role ROLE]     give access; ROLE is viewer (default), editor or owner
   haven unshare APP WHO                 take access away
   haven access APP                      who has access
+  haven why APP                         what is wrong with a failing app, and how to fix it
   haven logs APP [-f] [--since 10m] [--grep TEXT] [-n 200]
                                         the app's output; -f keeps following
   haven secrets APP                     list secret names (values are write-only)
@@ -135,6 +136,8 @@ func (c *cli) run(args []string) int {
 		} else {
 			fmt.Fprintln(c.out, tok)
 		}
+	case "why":
+		err = c.why(args[1:])
 	case "egress":
 		err = c.egress(args[1:])
 	case "mcp":

@@ -4,7 +4,14 @@ A cloud for small software: a safe home for the tools people build with coding a
 
 **What this project is.** A from-scratch platform in the style of Vercel, Cloud Run or Heroku, built to learn and demonstrate how such systems work underneath: a scheduler and failure detection across machines, a load-balancing reverse proxy, sign-in and permissions, encryption, a log store, scale to zero, a web console, and the tests and design records behind each. It does not try to replace those products. Where it aims to stand apart is safety for software that AI agents write and use (see the [roadmap](docs/design.md#milestones)). Every design choice is recorded with its reasons in [docs/adr](docs/adr), and the numbers quoted here were measured.
 
-> Status: **live on AWS since 22 December 2026, M5 done.** Haven runs on one small EC2 machine in us-east-2, set up by [Terraform](infra/aws), with HTTPS, GitLab sign-in and deploys from GitHub Actions; apps are deployed to it from a laptop with `haven deploy`. Under it: a Postgres store with leader election so a second control plane takes over in about 5 s (M5.4); request metrics, SLOs and burn-rate alerts (M5.5); autoscaling and canary deploys that roll back on their own (M5.6); load balancing across machines, failure detection and scale to zero (M5.1 to M5.3). Before it: a React and TypeScript console (M4); storage, encrypted secrets and a log store built from scratch (M3); a login wall with Google-Doc-style sharing (M2); one-command deploys with zero-downtime releases (M1). M6 has begun: every app now runs as its own user, in its own namespaces and private root, under memory and process limits, with no outgoing connections ([ADR 0014](docs/adr/0014-app-isolation.md)), and container images run in a network of their own ([ADR 0015](docs/adr/0015-container-images.md)). Also new: deploys that survive a control-plane failover and a cache at the edge ([ADR 0016](docs/adr/0016-deploy-queue-and-edge-cache.md)), an MCP gateway that defends agents against poisoned tools ([ADR 0017](docs/adr/0017-mcp-gateway.md)), and a Helm chart and a highly available AWS stack, with checks that run in CI ([ADR 0018](docs/adr/0018-kubernetes-and-ha-aws.md)). See the [milestones](docs/design.md#milestones).
+> **Status:** live on AWS since 22 December 2026, milestones M0 to M8 built and tested (see the [milestones](docs/design.md#milestones)). Highlights, each measured:
+>
+> - **Isolation:** every app is its own user, in its own namespaces, network and read-only root. It can make outgoing connections only to hosts on its allow list ([ADR 0014](docs/adr/0014-app-isolation.md), [0019](docs/adr/0019-egress-allow-lists-and-scans.md)).
+> - **Containers from the specs:** stock Docker Hub images (including `nginx:alpine`) run unprivileged ([ADR 0015](docs/adr/0015-container-images.md)).
+> - **Staying up:** the leader is elected through Postgres, deploys survive failover, routers cache at the edge, and canaries roll back on their own ([ADR 0009](docs/adr/0009-postgres-and-leader-election.md), [0011](docs/adr/0011-canary-deploys.md), [0016](docs/adr/0016-deploy-queue-and-edge-cache.md)).
+> - **Kubernetes and AWS:** a Helm chart tested on kind by killing its leader, and an AWS stack with Auto Scaling, load balancers and RDS ([ADR 0018](docs/adr/0018-kubernetes-and-ha-aws.md)).
+> - **For AI agents:** an MCP server, so coding agents deploy and share apps, and an MCP gateway against tool poisoning, measured on MCPTox ([ADR 0017](docs/adr/0017-mcp-gateway.md)).
+> - **When things break:** `haven why` diagnoses failures from the logs ([ADR 0020](docs/adr/0020-diagnosis-provenance-and-gvisor.md)).
 
 ## Try it
 
@@ -46,6 +53,11 @@ Open `http://notes.localhost:8080` in Chrome and sign in as `sam@example.com`: y
 | `haven metrics APP` | requests/s, failure rate, p50/p95/p99 and SLO status; the console's Metrics tab charts them ([ADR 0012](docs/adr/0012-metrics-slos-and-alerts.md)) |
 | `haven slo APP --availability 99.5 --latency 500ms` | set the app's objectives; burn-rate alerts fire when the error budget is spent too fast |
 | `haven deploy --image IMAGE --name APP` | run a container image from a public registry: pinned to its digest, verified, run isolated ([ADR 0015](docs/adr/0015-container-images.md)) |
+| `haven deploy --image IMAGE --name APP --scratch /var/cache/x` | give folders of the image an empty writable folder on every start, for images that write outside `/tmp` and `/data` |
+| `haven egress APP --allow api.openai.com` | let the app reach these hosts over HTTPS, and nothing else ([ADR 0019](docs/adr/0019-egress-allow-lists-and-scans.md)) |
+| `haven why APP` | what is wrong with a failing app, the log line that shows it, and the fix |
+| `haven token` | your API token, for scripts: `curl -H "Authorization: Bearer $(haven token)" https://APP.<domain>` |
+| `haven mcp` | an MCP server for coding agents: `claude mcp add haven -- haven mcp` |
 | `haven apps`, `haven delete APP` | |
 
 **Add a machine:** in another terminal, `./bin/haven-agent --name node-2 --data /tmp/haven-node-2`. Then `haven scale notes 2` puts one copy on each; stop a machine with Ctrl-C and watch `haven nodes` and the console move its copy.
@@ -165,3 +177,5 @@ The design (architecture, security model, what is built from scratch and why, mi
 
 - `make check` runs formatting and vet; `make test` runs the tests; CI runs both, the race detector against a real Postgres, the console's tests in Chrome, Terraform and shell checks, and an image build on every push. A green build on `main` deploys to AWS.
 - Every milestone ends with tests, a short design note, and a recorded demo.
+- Releases are signed: each carries Sigstore-signed build provenance and an SPDX SBOM. Check one with `gh attestation verify <sha>.tar.gz --repo Kanchi11/haven` ([ADR 0020](docs/adr/0020-diagnosis-provenance-and-gvisor.md)).
+- [CONTRIBUTING.md](CONTRIBUTING.md) explains how to work on Haven; [SECURITY.md](SECURITY.md) explains how to report a vulnerability. Haven is under the [MIT license](LICENSE).

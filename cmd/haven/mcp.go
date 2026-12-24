@@ -180,6 +180,14 @@ func mcpTools() []mcpTool {
 				}
 				return cmd, nil
 			}},
+		{Name: "diagnose", Title: "Why is this app failing",
+			Description: "Explains why an app's last deploy failed or why it keeps crashing, from its build log and output: each problem with the log line that shows it and the change that fixes it (a dependency to add, the port to read, a folder to write in, a host to allow, a secret to set). " +
+				"Call it after a failed deploy, apply the fix in the code, and deploy again.",
+			InputSchema: obj(map[string]any{"app": appProp}, "app"), Annotations: readOnly,
+			args: func(a map[string]any) ([]string, error) {
+				app, err := appArg(a)
+				return []string{"why", app}, err
+			}},
 		{Name: "app_metrics", Title: "App metrics", Description: "Requests per second, error rate, latency percentiles and SLO status for an app.",
 			InputSchema: obj(map[string]any{"app": appProp, "window": str("how far back, e.g. 15m, 1h or 6h (default 1h)")}, "app"),
 			Annotations: readOnly,

@@ -1,7 +1,32 @@
 import { useState } from "react";
+import { useAsync } from "../../hooks";
 import { useNavigate } from "react-router";
 import { api, type AppInfo } from "../../api";
 import { ErrorNote, StatusBadge, isForbidden } from "../../components/ui";
+
+// WhatsWrong shows Haven's diagnosis of a failing app: each problem, the
+// log line that shows it, and what to change.
+function WhatsWrong({ app }: { app: string }) {
+  const d = useAsync("diagnosis/" + app, () => api.diagnosis(app));
+  if (isForbidden(d.error) || !d.data || d.data.healthy) return null;
+  return (
+    <section className="panel diagnosis" aria-labelledby="diag-title">
+      <h2 id="diag-title">What's wrong</h2>
+      <ol>
+        {d.data.findings.map((f, i) => (
+          <li key={i}>
+            <strong>{f.problem}</strong>
+            {f.evidence && <pre className="evidence">{f.evidence}</pre>}
+            <p>
+              <span className="muted">Fix: </span>
+              {f.fix}
+            </p>
+          </li>
+        ))}
+      </ol>
+    </section>
+  );
+}
 
 // Controls changes how many copies run and when the app sleeps. People who
 // may only view the app get a 403 from the API, shown in words.
@@ -119,6 +144,7 @@ export function Overview({ info, onChange }: { info: AppInfo; onChange: () => vo
         <dt>Restarts after crashes</dt>
         <dd>{info.restarts}</dd>
       </dl>
+      {(info.releases?.[0]?.status === "failed" || info.restarts > 0 || info.unschedulable) && <WhatsWrong app={info.name} />}
       <Controls info={info} onChange={onChange} />
       {info.unschedulable && (
         <p className="error" role="alert">

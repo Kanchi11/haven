@@ -139,3 +139,29 @@ describe("ago", () => {
     expect(ago("not a time", now)).toBe("not a time");
   });
 });
+
+describe("What's wrong", () => {
+  it("shows Haven's diagnosis for a failing app, and nothing for a healthy one", async () => {
+    stubFetch({
+      "GET /api/v1/apps/bot/diagnosis": () => [
+        200,
+        { healthy: false, summary: "x", findings: [{ problem: "The app needs the setting OPENAI_API_KEY", evidence: "KeyError: 'OPENAI_API_KEY'", fix: "haven secrets set bot OPENAI_API_KEY=..." }] },
+      ],
+    });
+    render(
+      <MemoryRouter>
+        <Overview info={app({ name: "bot", running: false, releases: [{ id: "r1", status: "failed" }] })} onChange={() => {}} />
+      </MemoryRouter>,
+    );
+    expect(await screen.findByText("The app needs the setting OPENAI_API_KEY")).toBeInTheDocument();
+    expect(screen.getByText("KeyError: 'OPENAI_API_KEY'")).toBeInTheDocument();
+
+    const calls = stubFetch({});
+    render(
+      <MemoryRouter>
+        <Overview info={app({ name: "fine", releases: [{ id: "r2", status: "live" }] })} onChange={() => {}} />
+      </MemoryRouter>,
+    );
+    expect(calls.filter((c) => c.key.includes("diagnosis/fine"))).toHaveLength(0);
+  });
+});

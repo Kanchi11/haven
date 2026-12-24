@@ -201,3 +201,8 @@ details.danger > * + * { margin-top: 0.75rem; }
 .status-bad { color: var(--bad); font-weight: 600; }
 .status-ok::before { content: "✓ "; }
 .status-bad::before { content: "! "; }
+
+.diagnosis { border-left: 3px solid var(--bad); }
+.diagnosis ol { margin: 0; padding-left: 1.2rem; display: grid; gap: 0.8rem; }
+.diagnosis p { margin: 0.3rem 0 0; }
+.diagnosis .evidence { margin: 0.35rem 0 0; font-size: 0.8rem; white-space: pre-wrap; word-break: break-word; }

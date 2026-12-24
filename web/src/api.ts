@@ -24,6 +24,8 @@ export type ReleaseStatus = "building" | "starting" | "live" | "failed" | "super
 
 export type NodeInfo = { name: string; addr: string; alive: boolean; capacity_mb: number; used_mb: number; copies: number; last_seen: string };
 
+export type Diagnosis = { healthy: boolean; summary: string; findings: { problem: string; evidence?: string; fix: string }[] };
+
 export type Grant = { relation: Role | string; subject: string };
 export type Role = "owner" | "editor" | "viewer";
 
@@ -124,6 +126,7 @@ export const api = {
     (await call<{ secrets: SecretInfo[] }>("POST", `${app(name)}/secrets`, { set, unset })).secrets,
   metrics: (name: string, window: string) =>
     call<MetricsReport>("GET", `${app(name)}/metrics?window=${encodeURIComponent(window)}`),
+  diagnosis: (name: string) => call<Diagnosis>("GET", `${app(name)}/diagnosis`),
   nodes: async () => (await call<{ nodes: NodeInfo[] }>("GET", "/v1/nodes")).nodes,
   scale: (name: string, replicas: number) => call<AppInfo>("POST", `${app(name)}/scale`, { replicas }),
   sleep: (name: string, after: "now" | "never" | "default" | string) => call<AppInfo>("POST", `${app(name)}/sleep`, { after }),

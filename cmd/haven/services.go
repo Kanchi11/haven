@@ -594,3 +594,39 @@ func (c *cli) egress(args []string) error {
 	fmt.Fprintln(c.out, "Its copies find the way in HTTPS_PROXY; anything else stays blocked.")
 	return nil
 }
+
+// why explains what is wrong with an app, from its logs.
+func (c *cli) why(args []string) error {
+	if len(args) != 1 {
+		return errors.New("usage: haven why APP")
+	}
+	resp, err := c.request(http.MethodGet, "/v1/apps/"+args[0]+"/diagnosis", "", nil)
+	if err != nil {
+		return c.unreachable(err)
+	}
+	var rep struct {
+		Healthy  bool   `json:"healthy"`
+		Summary  string `json:"summary"`
+		Findings []struct {
+			Problem, Evidence, Fix string
+		} `json:"findings"`
+	}
+	if err := decode(resp, &rep, http.StatusOK); err != nil {
+		return err
+	}
+	if rep.Healthy {
+		fmt.Fprintf(c.out, "%s: no problems found.\n", args[0])
+		return nil
+	}
+	for i, f := range rep.Findings {
+		if i > 0 {
+			fmt.Fprintln(c.out)
+		}
+		fmt.Fprintf(c.out, "%s\n", sanitize(f.Problem))
+		if f.Evidence != "" {
+			fmt.Fprintf(c.out, "  seen: %s\n", sanitize(f.Evidence))
+		}
+		fmt.Fprintf(c.out, "  fix:  %s\n", sanitize(f.Fix))
+	}
+	return nil
+}

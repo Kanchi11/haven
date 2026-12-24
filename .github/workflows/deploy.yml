@@ -14,7 +14,8 @@ on:
 
 permissions:
   contents: read
-  id-token: write  # to obtain short-lived AWS credentials; no stored keys
+  id-token: write      # short-lived AWS credentials, and Sigstore signing; no stored keys
+  attestations: write  # signed build provenance and SBOM for each release
 
 concurrency:
   group: deploy
@@ -48,7 +49,7 @@ jobs:
           SHA=$(git rev-parse HEAD)
           echo "SHA=$SHA" >> "$GITHUB_ENV"
           mkdir -p out/bin
-          for cmd in havend haven-agent router haven; do
+          for cmd in havend haven-agent router haven haven-mcp-gateway; do
             CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath \
               -ldflags "-X github.com/Kanchi11/haven/internal/version.Version=${SHA:0:12}" \
               -o out/bin/$cmd ./cmd/$cmd
@@ -62,6 +63,27 @@ jobs:
           tar -czf "$SHA.tar.gz" -C out .
           sha256sum "$SHA.tar.gz" | cut -d' ' -f1 > "$SHA.sha256"
 
+      # What is inside: every Go module and npm package, as an SPDX SBOM.
+      - name: SBOM
+        uses: anchore/sbom-action@v0
+        with:
+          path: .
+          format: spdx-json
+          output-file: release.spdx.json
+          upload-artifact: false
+
+      # Signed statements anyone can check with:
+      #   gh attestation verify <sha>.tar.gz --repo Kanchi11/haven
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: ${{ env.SHA }}.tar.gz
+      - name: Attest SBOM
+        uses: actions/attest-sbom@v2
+        with:
+          subject-path: ${{ env.SHA }}.tar.gz
+          sbom-path: release.spdx.json
+
       - uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
@@ -71,6 +93,7 @@ jobs:
         run: |
           aws s3 cp --only-show-errors "$SHA.tar.gz" "s3://${{ vars.HAVEN_RELEASES_BUCKET }}/releases/$SHA.tar.gz"
           aws s3 cp --only-show-errors "$SHA.sha256" "s3://${{ vars.HAVEN_RELEASES_BUCKET }}/releases/$SHA.sha256"
+          aws s3 cp --only-show-errors release.spdx.json "s3://${{ vars.HAVEN_RELEASES_BUCKET }}/releases/$SHA.spdx.json"
 
       - name: Install on the instance
         run: |

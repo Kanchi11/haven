@@ -376,3 +376,34 @@ func TestTokenCommand(t *testing.T) {
 		t.Fatalf("signed out: %d %s", code, errOut2)
 	}
 }
+
+func TestWhy(t *testing.T) {
+	c, out, errOut := newCLI(t)
+	ok := filepath.Join(t.TempDir(), "fine")
+	os.Mkdir(ok, 0o755)
+	os.WriteFile(filepath.Join(ok, "index.html"), []byte("x"), 0o644)
+	if code := c.run([]string{"deploy", ok}); code != 0 {
+		t.Fatalf("deploy: %s", errOut)
+	}
+	out.Reset()
+	if code := c.run([]string{"why", "fine"}); code != 0 || !strings.Contains(out.String(), "no problems found") {
+		t.Fatalf("healthy: %d %s %s", code, out, errOut)
+	}
+	// An app that crashes on start for want of a setting.
+	bad := filepath.Join(t.TempDir(), "bot")
+	os.Mkdir(bad, 0o755)
+	os.WriteFile(filepath.Join(bad, "app.py"), []byte("import os\nprint('starting')\nkey = os.environ['OPENAI_API_KEY']\n"), 0o644)
+	os.WriteFile(filepath.Join(bad, "Procfile"), []byte("web: python3 app.py\n"), 0o644)
+	if code := c.run([]string{"deploy", bad}); code == 0 {
+		t.Fatal("a crashing app deployed")
+	}
+	out.Reset()
+	if code := c.run([]string{"why", "bot"}); code != 0 {
+		t.Fatalf("why: %s", errOut)
+	}
+	for _, want := range []string{"needs the setting OPENAI_API_KEY", "seen: KeyError: 'OPENAI_API_KEY'", "haven secrets set bot OPENAI_API_KEY=..."} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("why lacks %q:\n%s", want, out)
+		}
+	}
+}
