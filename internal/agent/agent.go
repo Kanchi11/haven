@@ -26,6 +26,7 @@ import (
 	"github.com/Kanchi11/haven/internal/endpoints"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -550,6 +551,20 @@ func (a *Agent) supervise(ctx context.Context, in *instance) {
 				system("cannot isolate the app: %v", err)
 				return
 			}
+		}
+		if asg.Image == "" && !loopback(a.cfg.Addr) {
+			// Apps listen on 127.0.0.1 only; routers on other machines
+			// reach this copy at this machine's address, through a
+			// forwarder on the same port (image copies have theirs).
+			fw, ferr := forwardOn(net.JoinHostPort(a.cfg.Addr, strconv.Itoa(port)), fmt.Sprintf("127.0.0.1:%d", port))
+			if ferr != nil {
+				unlimit()
+				in.set(func(s *agentapi.InstanceStatus) { s.State, s.Error = agentapi.Failed, ferr.Error() })
+				system("cannot open the app to other machines: %v", ferr)
+				return
+			}
+			prev := unlimit
+			unlimit = func() int { fw.Close(); return prev() }
 		}
 		proc, err := runtime.Start(spec)
 		if err == nil {

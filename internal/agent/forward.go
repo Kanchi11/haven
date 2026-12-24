@@ -25,7 +25,12 @@ type forwarder struct {
 }
 
 func forward(port int, target string) (*forwarder, error) {
-	ln, err := net.Listen("tcp", ":"+strconv.Itoa(port))
+	return forwardOn(":"+strconv.Itoa(port), target)
+}
+
+// forwardOn is forward on one address only.
+func forwardOn(listen, target string) (*forwarder, error) {
+	ln, err := net.Listen("tcp", listen)
 	if err != nil {
 		return nil, fmt.Errorf("forward: %w", err)
 	}
@@ -111,4 +116,14 @@ func (a *Agent) freeSlot(s int) {
 	a.mu.Lock()
 	delete(a.slots, s)
 	a.mu.Unlock()
+}
+
+// loopback reports whether addr (a host, without a port) is this machine's
+// own loopback address, which needs no forwarder.
+func loopback(addr string) bool {
+	if addr == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(addr)
+	return ip != nil && ip.IsLoopback()
 }

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -81,10 +82,15 @@ func site(t *testing.T) ([]byte, string) {
 }
 
 func runAgent(t *testing.T, cp *fakeCP) (*Agent, string) {
+	return runAgentAt(t, cp, "")
+}
+
+// runAgentAt runs an agent whose routers reach it at addr ("" = 127.0.0.1).
+func runAgentAt(t *testing.T, cp *fakeCP, addr string) (*Agent, string) {
 	srv := httptest.NewServer(cp)
 	t.Cleanup(srv.Close)
 	dir := t.TempDir()
-	a, err := New(Config{Name: "n1", ControlPlane: srv.URL, Token: "node-token", DataDir: dir,
+	a, err := New(Config{Name: "n1", ControlPlane: srv.URL, Token: "node-token", DataDir: dir, Addr: addr,
 		Heartbeat: 50 * time.Millisecond, StartTimeout: 5 * time.Second, Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
 	if err != nil {
 		t.Fatal(err)
@@ -197,4 +203,50 @@ func TestReapsAppsLeftByACrashedAgent(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, "run", "web-1")); err == nil {
 		t.Error("run file not removed")
 	}
+}
+
+// On a real network the router runs on another machine and reaches a copy
+// at this machine's address, not 127.0.0.1, where apps listen. (On AWS,
+// before the forwarder, every request through another machine's router got
+// 502.) This machine's own network address stands in for it.
+func TestCopiesAnswerOnTheMachinesAddress(t *testing.T) {
+	var host string
+	addrs, _ := net.InterfaceAddrs()
+	for _, a := range addrs {
+		if n, ok := a.(*net.IPNet); ok && n.IP.To4() != nil && !n.IP.IsLoopback() {
+			host = n.IP.String()
+			break
+		}
+	}
+	if host == "" {
+		t.Skip("no network address on this machine")
+	}
+	art, sha := site(t)
+	cp := &fakeCP{artifact: art, as: agentapi.Assignments{Epoch: "e", Version: 1, Apps: []string{"web"},
+		Assignments: []agentapi.Assignment{{ID: "web-1", App: "web", Release: "r1", Artifact: sha}}}}
+	runAgentAt(t, cp, host)
+	st := waitState(t, cp, agentapi.Ready)
+	resp, err := http.Get("http://" + host + ":" + itoa(st.Port) + "/")
+	if err != nil {
+		t.Fatalf("the copy does not answer on the machine's address: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if string(body) != "from the artifact" {
+		t.Fatalf("served %q", body)
+	}
+	// Stopping the copy closes its forwarder too.
+	cp.mu.Lock()
+	cp.as = agentapi.Assignments{Epoch: "e", Version: 2, Apps: []string{}, Assignments: nil}
+	cp.mu.Unlock()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if c, err := net.DialTimeout("tcp", host+":"+itoa(st.Port), time.Second); err != nil {
+			return
+		} else {
+			c.Close()
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatal("the forwarder outlived its copy")
 }

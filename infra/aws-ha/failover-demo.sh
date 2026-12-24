@@ -10,7 +10,7 @@ set -eu
 : "${DOMAIN:?set DOMAIN, e.g. 3-14-15-92.sslip.io}"
 APP="${APP:-notes}"
 SECONDS_TOTAL="${SECONDS_TOTAL:-180}"
-RATE="${RATE:-50}"
+RATE="${RATE:-30}"  # under the router's default limit of 50 requests a second per person and app
 REGION="${REGION:-us-east-2}"
 TF="terraform -chdir=infra/aws-ha"
 TG=$($TF output -raw leader_target_group)

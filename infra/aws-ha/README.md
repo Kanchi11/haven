@@ -41,6 +41,8 @@ draws down free-plan credits).
 
 Plain HTTP only: TLS at an ALB needs an ACM certificate for your domain.
 
+Gotchas from the first run: the first Auto Scaling group in an account can fail with "Access denied … AWSServiceRoleForAutoScaling" while AWS creates that role (apply again a minute later); and `aws login` credentials last only a little while, so sign in again (unset the old `AWS_*` variables first) just before step 5.
+
 ## Run the failover demo
 
 About an hour at the terminal, a few dollars of free-plan credits, and
@@ -101,7 +103,7 @@ output dashboard`) in a browser, then:
 DOMAIN=$DOMAIN infra/aws-ha/failover-demo.sh
 ```
 
-It sends 50 requests a second for three minutes, terminates the machine
+It sends 30 requests a second (under the default limit of 50 per person and app) for three minutes, terminates the machine
 leading the control plane after 40 seconds, and prints how many requests
 failed. The Auto Scaling group starts a replacement on its own.
 
