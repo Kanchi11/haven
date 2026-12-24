@@ -87,13 +87,14 @@ cat /etc/shadow >/dev/null 2>&1 && echo "READ_SHADOW" || echo "shadow: denied"
 touch /usr/evil 2>/dev/null && echo "WROTE_USR" || echo "usr: read-only"
 echo hi > "$DATA/note" && echo "data: writable"
 echo hi > /tmp/x && echo "tmp: writable"
+echo "reopened stdout" > /proc/self/fd/1 && echo "stdout: reopenable"
 ls /dev | tr '\n' ' '; echo
 exit 3`)
 	if code != 3 {
 		t.Errorf("exit code %d, want the app's own 3\n%s", code, out)
 	}
 	for _, want := range []string{"init=" + InitName, "host=notes", fmt.Sprintf("uid=%d gid=%d", RunUID+7, RunUID+7), "NoNewPrivs:\t1",
-		"control plane: absent", "shadow: denied", "usr: read-only", "data: writable", "tmp: writable"} {
+		"control plane: absent", "shadow: denied", "usr: read-only", "data: writable", "tmp: writable", "reopened stdout", "stdout: reopenable"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q in:\n%s", want, out)
 		}

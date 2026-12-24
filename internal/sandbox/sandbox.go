@@ -202,6 +202,18 @@ func initMain() (int, error) {
 			os.Setenv("PATH", v)
 		}
 	}
+	// The app's output pipes were made by root. Programs that reopen them
+	// by name (nginx logs to /dev/stderr, which is /proc/self/fd/2) need to
+	// own them, as runc arranges for containers. Each copy has pipes of its
+	// own; anything else (a terminal, /dev/null, a socket) is left alone.
+	for fd := 0; fd <= 2; fd++ {
+		var st syscall.Stat_t
+		if syscall.Fstat(fd, &st) == nil && st.Mode&syscall.S_IFMT == syscall.S_IFIFO {
+			if err := syscall.Fchown(fd, sp.UID, sp.GID); err != nil {
+				return 0, fmt.Errorf("hand fd %d to the app: %w", fd, err)
+			}
+		}
+	}
 	cmd := exec.Command(sp.Argv[0], sp.Argv[1:]...)
 	cmd.Dir, cmd.Env = sp.Dir, sp.Env
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = nil, os.Stdout, os.Stderr
