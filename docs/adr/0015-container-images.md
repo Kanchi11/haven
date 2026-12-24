@@ -21,6 +21,8 @@ Most software ships as container images. Haven could only build apps from source
 
 A static Go web server, packaged as a multi-platform OCI image and served by a registry on the same machine, deployed through the whole platform: pinned to the index digest, the linux/amd64 manifest picked, pulled, verified and unpacked in 72 ms, then served through the router. From inside, it ran as user 200000, saw only the image's own files (`app data dev etc proc tmp`), could not read the host's hidden folder or reach 169.254.169.254, could not change its image, and could write `/data`. The same image changed to ignore `$PORT` and listen on port 80, as stock nginx does, served through the router from its own network and could reach neither the host (10.89.0.1) nor 169.254.169.254; deleting the app removed its network.
 
+On the live AWS machine (23 December 2026), `haven deploy --image nginxinc/nginx-unprivileged:alpine` pinned the tag to its index digest, pulled the linux/arm64 image from Docker Hub in 1.3 s (269 ms the second time, the layers already on disk and checked) and served it over HTTPS. The first attempt found a gap: nginx logs to `/dev/stderr`, and reopening that pipe by name needs to own it, so the sandbox now hands an app its own output pipes before starting it, as runc does.
+
 The tests in `internal/oci` serve images from a registry inside the test that asks for bearer tokens, and check that a tampered layer, a manifest served under the wrong digest, a missing platform and a missing tag are refused, that whiteouts and opaque folders work, that a symbolic link cannot carry a write outside the image, and that an unchanged image is not downloaded again.
 
 ## Consequences
