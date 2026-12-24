@@ -151,3 +151,46 @@ func TestShellQuote(t *testing.T) {
 		t.Fatalf("got %s", got)
 	}
 }
+
+func TestScratchFolders(t *testing.T) {
+	good := [][]string{nil, {"/var/cache/nginx"}, {"/var/cache/nginx", "/var/run", "/etc/nginx/conf.d"}}
+	for _, g := range good {
+		if err := CheckScratch(g); err != nil {
+			t.Errorf("%v refused: %v", g, err)
+		}
+	}
+	bad := map[string][]string{
+		"relative":   {"var/cache"},
+		"not clean":  {"/var/../etc"},
+		"trailing":   {"/var/cache/"},
+		"root":       {"/"},
+		"proc":       {"/proc/self"},
+		"tmp":        {"/tmp"},
+		"data":       {"/data/x"},
+		"twice":      {"/a", "/a"},
+		"comma":      {"/a,b"},
+		"too many":   {"/a", "/b", "/c", "/d", "/e", "/f", "/g", "/h", "/i"},
+		"dev":        {"/dev/shm"},
+		"sys":        {"/sys"},
+		"nul":        {"/a\x00b"},
+		"dot dot":    {"/.."},
+		"double /":   {"//etc"},
+		"dot":        {"/./etc"},
+		"tmp prefix": {"/tmp/x"},
+	}
+	for name, b := range bad {
+		if err := CheckScratch(b); err == nil {
+			t.Errorf("%s: %v accepted", name, b)
+		}
+	}
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, ImageFile), []byte(`{"image":"nginx:alpine","scratch":["/var/cache/nginx","/var/run"]}`), 0o644)
+	p, err := Detect(dir)
+	if err != nil || p.Kind != Image || len(p.Scratch) != 2 || !strings.Contains(p.Reason, "/var/cache/nginx") {
+		t.Fatalf("%+v %v", p, err)
+	}
+	os.WriteFile(filepath.Join(dir, ImageFile), []byte(`{"image":"nginx:alpine","scratch":["/proc"]}`), 0o644)
+	if _, err := Detect(dir); err == nil {
+		t.Fatal("a scratch folder over /proc was accepted")
+	}
+}

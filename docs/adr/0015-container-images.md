@@ -28,6 +28,6 @@ The tests in `internal/oci` serve images from a registry inside the test that as
 ## Consequences
 
 - Apps that look something up on the network while starting (a DNS lookup) wait for it to time out, since nothing outside is reachable; Python's `http.server` does this before it listens.
-- Images expecting to run as root, or to write outside `/tmp` and `/data`, fail: they run as an unprivileged user on a read-only root, on purpose.
+- Images expecting to run as root fail: they run as an unprivileged user, on purpose. Images that write outside `/tmp` and `/data` (stock nginx creates `/var/cache/nginx/client_temp`) can name those folders with `--scratch`: each gets an empty, private, memory-backed folder owned by the app on every start (64 MiB, counted in its memory limit), while the rest of the image stays read-only. Scratch paths are resolved inside the image, so an image's link such as `/var/run -> /run` cannot aim a mount at the host; a sandbox test checks exactly that with an Alpine-style link.
 - Only public images; zstd-compressed layers are refused for now.
 - Pulls from the internet are tested on the AWS machine, since this project's development sandbox cannot reach registries.

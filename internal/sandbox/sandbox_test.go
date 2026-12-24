@@ -394,3 +394,105 @@ func (s *syncBuffer) Write(p []byte) (int, error) {
 	return s.b.Write(p)
 }
 func (s *syncBuffer) String() string { s.mu.Lock(); defer s.mu.Unlock(); return s.b.String() }
+
+// tinyImage makes an image root holding the host's /bin/sh and the
+// libraries it needs, laid out like a container image, with /var/run a
+// link to /run as in Alpine.
+func tinyImage(t *testing.T, top string) string {
+	t.Helper()
+	root := filepath.Join(top, "image")
+	sh, err := filepath.EvalSymlinks("/bin/sh")
+	if err != nil {
+		t.Skip("no /bin/sh")
+	}
+	files := []string{sh}
+	out, err := exec.Command("ldd", sh).Output()
+	if err != nil {
+		t.Skipf("ldd: %v", err)
+	}
+	for _, f := range strings.Fields(string(out)) {
+		if strings.HasPrefix(f, "/") {
+			files = append(files, f)
+		}
+	}
+	for _, f := range files {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dst := filepath.Join(root, f)
+		os.MkdirAll(filepath.Dir(dst), 0o755)
+		if err := os.WriteFile(dst, b, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if sh != "/bin/sh" {
+		os.MkdirAll(filepath.Join(root, "bin"), 0o755)
+		os.Symlink(sh, filepath.Join(root, "bin/sh"))
+	}
+	for _, d := range []string{"tmp", "dev", "proc", "data", "run", "etc", "var/cache/app"} {
+		os.MkdirAll(filepath.Join(root, d), 0o755)
+	}
+	os.Symlink("/run", filepath.Join(root, "var/run"))
+	os.WriteFile(filepath.Join(root, "etc/readme"), []byte("x"), 0o644)
+	return root
+}
+
+func TestScratchFolders(t *testing.T) {
+	needRoot(t)
+	e := setup(t, RunUID+9)
+	root := tinyImage(t, filepath.Dir(e.app))
+	cfg := e.cfg
+	cfg.Writable = nil
+	cfg.Rootfs = root
+	cfg.Mounts = []Mount{{Src: e.data, Dst: "/data"}}
+	cfg.Scratch = []string{"/var/cache/app", "/var/run"}
+	marker := fmt.Sprintf("haven-scratch-%d", os.Getpid())
+	script := `
+echo hi > /var/cache/app/f && echo "cache: writable"
+echo hi > /var/run/` + marker + ` && echo "var/run: writable"
+test -e /run/` + marker + ` && echo "lands in the image's /run"
+echo hi > /etc/x 2>/dev/null && echo "WROTE_ETC" || echo "etc: read-only"
+echo hi > /data/note && echo "data: writable"`
+	cmd, err := Command(cfg, "/", []string{"/bin/sh", "-c", script}, []string{"PATH=/bin:/usr/bin"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &out
+	err = cmd.Run()
+	Release(cmd)
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out.String())
+	}
+	for _, want := range []string{"cache: writable", "var/run: writable", "lands in the image's /run", "etc: read-only", "data: writable"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("missing %q in:\n%s", want, out.String())
+		}
+	}
+	if strings.Contains(out.String(), "WROTE_ETC") {
+		t.Error("the image's /etc was writable")
+	}
+	// The link /var/run -> /run stayed inside the image: nothing reached
+	// the host's /run, nor the image's files on disk.
+	if _, err := os.Stat("/run/" + marker); err == nil {
+		os.Remove("/run/" + marker)
+		t.Fatal("a scratch folder escaped onto the host's /run")
+	}
+	if _, err := os.Stat(filepath.Join(root, "var/cache/app/f")); err == nil {
+		t.Fatal("a scratch write reached the image on disk")
+	}
+
+	// A scratch path that is a file, or missing, is refused.
+	for _, bad := range []string{"/etc/readme", "/nowhere"} {
+		cfg.Scratch = []string{bad}
+		cmd, _ := Command(cfg, "/", []string{"/bin/sh", "-c", "true"}, nil)
+		var o bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &o, &o
+		err := cmd.Run()
+		Release(cmd)
+		if err == nil || !strings.Contains(o.String(), "not a folder in the image") {
+			t.Errorf("scratch %s: %v %s", bad, err, o.String())
+		}
+	}
+}

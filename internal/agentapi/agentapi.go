@@ -52,8 +52,9 @@ type Assignment struct {
 	Gen      int               `json:"gen"` // bumped when the app's configuration (secrets) changes
 	Artifact string            `json:"artifact"`
 	Build    [][]string        `json:"build,omitempty"`
-	Start    string            `json:"start,omitempty"` // empty: a static site
-	Image    string            `json:"image,omitempty"` // a container image, pinned by digest: run it instead
+	Start    string            `json:"start,omitempty"`   // empty: a static site
+	Image    string            `json:"image,omitempty"`   // a container image, pinned by digest: run it instead
+	Scratch  []string          `json:"scratch,omitempty"` // image folders that get an empty writable folder
 	Env      []string          `json:"env"`
 	Redact   map[string]string `json:"redact,omitempty"` // secret name -> value, kept out of logs
 	MemoryMB int               `json:"memory_mb"`

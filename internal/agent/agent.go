@@ -479,6 +479,7 @@ func (a *Agent) supervise(ctx context.Context, in *instance) {
 		if a.iso != nil && asg.Image != "" {
 			spec.Sandbox, err = a.iso.forImage(asg.App, img.Rootfs, data)
 			if err == nil {
+				spec.Sandbox.Scratch = asg.Scratch
 				unlimit, err = a.iso.limit(spec.Sandbox, asg.ID, sandbox.Limits{MemoryMB: asg.MemoryMB, PIDs: 512})
 			}
 			if err != nil {

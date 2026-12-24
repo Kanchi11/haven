@@ -22,6 +22,7 @@ type Config struct {
 	RootBase, Cgroup         string
 	Rootfs                   string
 	Mounts                   []Mount
+	Scratch                  []string
 	NewNet                   bool
 }
 

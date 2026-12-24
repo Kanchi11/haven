@@ -34,7 +34,9 @@ Usage:
   haven logout                          sign out of this machine
   haven whoami                          who you are signed in as
   haven deploy [folder] [--name NAME]   deploy an app (default: this folder)
-  haven deploy --image REF --name APP   deploy a container image (it must listen on $PORT)
+  haven deploy --image REF --name APP [--scratch /var/cache/x,/run]
+                                        deploy a container image; --scratch gives folders
+                                        of it an empty writable folder on every start
   haven apps                            list the apps you can see
   haven share APP WHO [--role ROLE]     give access; ROLE is viewer (default), editor or owner
   haven unshare APP WHO                 take access away
@@ -58,6 +60,8 @@ Usage:
                                         try new releases on a share of traffic first;
                                         roll back on their own if errors rise
   haven delete APP                      stop an app and delete it
+  haven mcp                             an MCP server on stdin/stdout, for coding agents
+                                        (claude mcp add haven -- haven mcp)
   haven version                         print the version
 
 WHO is an email (sam@example.com), a whole domain (@example.com),
@@ -121,6 +125,8 @@ func (c *cli) run(args []string) int {
 	case "version":
 		fmt.Fprintln(c.out, "haven", version.Version)
 		return 0
+	case "mcp":
+		err = c.serveMCP(os.Stdin, os.Stdout) // an agent's MCP client talks on stdin and stdout
 	case "help", "-h", "--help":
 		fmt.Fprint(c.out, usage)
 		return 0
@@ -182,6 +188,7 @@ func (c *cli) deploy(args []string) error {
 	fs.SetOutput(c.err)
 	name := fs.String("name", "", "app name (default: the folder's name)")
 	image := fs.String("image", "", "deploy a container image (such as nginx:1.27) instead of a folder; it must listen on $PORT")
+	scratch := fs.String("scratch", "", "with --image: comma-separated folders of the image that get an empty writable folder on every start, e.g. /var/cache/nginx,/var/run")
 	// Accept the folder before or after flags: "haven deploy . --name x".
 	var dir string
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
@@ -192,6 +199,9 @@ func (c *cli) deploy(args []string) error {
 	}
 	if dir == "" {
 		dir = fs.Arg(0)
+	}
+	if *scratch != "" && *image == "" {
+		return errors.New("--scratch is for --image deploys (a folder's app can write in /tmp and $HAVEN_DATA_DIR)")
 	}
 	if *image != "" {
 		if dir != "" {
@@ -210,7 +220,16 @@ func (c *cli) deploy(args []string) error {
 			return err
 		}
 		defer os.RemoveAll(tmp)
-		spec, _ := json.Marshal(map[string]string{"image": *image})
+		var folders []string
+		for _, f := range strings.Split(*scratch, ",") {
+			if f = strings.TrimSpace(f); f != "" {
+				folders = append(folders, f)
+			}
+		}
+		if err := detect.CheckScratch(folders); err != nil {
+			return errors.New(strings.TrimPrefix(err.Error(), "detect: "))
+		}
+		spec, _ := json.Marshal(map[string]any{"image": *image, "scratch": folders})
 		if err := os.WriteFile(filepath.Join(tmp, detect.ImageFile), spec, 0o644); err != nil {
 			return err
 		}

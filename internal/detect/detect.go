@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -35,11 +36,14 @@ const ImageFile = "haven-image.json"
 // Start is a shell command; the platform sets PORT and the app must listen on
 // 127.0.0.1:$PORT (or 0.0.0.0).
 type Plan struct {
-	Kind   Kind       `json:"kind"`
-	Build  [][]string `json:"build,omitempty"` // argv lists, run in order
-	Start  string     `json:"start,omitempty"` // empty for static sites
-	Image  string     `json:"image,omitempty"` // for Kind Image: the reference, pinned to a digest on deploy
-	Reason string     `json:"reason"`          // why this plan, for the deploy log
+	Kind  Kind       `json:"kind"`
+	Build [][]string `json:"build,omitempty"` // argv lists, run in order
+	Start string     `json:"start,omitempty"` // empty for static sites
+	Image string     `json:"image,omitempty"` // for Kind Image: the reference, pinned to a digest on deploy
+	// Scratch: for Kind Image, folders of the image that get an empty,
+	// private, memory-backed folder on every start (the rest stays read-only).
+	Scratch []string `json:"scratch,omitempty"`
+	Reason  string   `json:"reason"` // why this plan, for the deploy log
 }
 
 // ErrUnknown means no rule matched.
@@ -259,10 +263,45 @@ func image(dir string) (Plan, error) {
 		return Plan{}, err
 	}
 	var spec struct {
-		Image string `json:"image"`
+		Image   string   `json:"image"`
+		Scratch []string `json:"scratch"`
 	}
 	if err := json.Unmarshal(b, &spec); err != nil || spec.Image == "" {
 		return Plan{}, fmt.Errorf("detect: %s must be {\"image\": \"name:tag\"}", ImageFile)
 	}
-	return Plan{Kind: Image, Image: spec.Image, Reason: "container image " + spec.Image}, nil
+	if err := CheckScratch(spec.Scratch); err != nil {
+		return Plan{}, err
+	}
+	reason := "container image " + spec.Image
+	if len(spec.Scratch) > 0 {
+		reason += "; scratch folders " + strings.Join(spec.Scratch, ", ")
+	}
+	return Plan{Kind: Image, Image: spec.Image, Scratch: spec.Scratch, Reason: reason}, nil
+}
+
+// MaxScratch is the most scratch folders an image app may ask for.
+const MaxScratch = 8
+
+// CheckScratch accepts absolute, clean folder paths that are not the root,
+// not where Haven mounts its own folders, and not listed twice.
+func CheckScratch(paths []string) error {
+	if len(paths) > MaxScratch {
+		return fmt.Errorf("detect: at most %d scratch folders", MaxScratch)
+	}
+	seen := map[string]bool{}
+	for _, p := range paths {
+		if !strings.HasPrefix(p, "/") || path.Clean(p) != p || p == "/" || strings.ContainsAny(p, "\x00,") {
+			return fmt.Errorf("detect: scratch folder %q must be a clean absolute path like /var/cache/nginx", p)
+		}
+		for _, own := range []string{"/proc", "/dev", "/sys", "/tmp", "/data"} {
+			if p == own || strings.HasPrefix(p, own+"/") {
+				return fmt.Errorf("detect: scratch folder %q: %s is Haven's own (/tmp and /data are already writable)", p, own)
+			}
+		}
+		if seen[p] {
+			return fmt.Errorf("detect: scratch folder %q listed twice", p)
+		}
+		seen[p] = true
+	}
+	return nil
 }

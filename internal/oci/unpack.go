@@ -262,3 +262,9 @@ func secureJoin(root, name string) (string, error) {
 	}
 	return filepath.Join(root, cur), nil
 }
+
+// SecureJoin resolves name inside root as if root were "/": symbolic links
+// are followed, but only within root, so a link to /run inside an image
+// means the image's own /run. Callers mounting onto the result must still
+// check it is what they expect (a folder, not a link).
+func SecureJoin(root, name string) (string, error) { return secureJoin(root, name) }

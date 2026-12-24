@@ -34,6 +34,8 @@ import (
 	goruntime "runtime"
 	"strings"
 	"syscall"
+
+	"github.com/Kanchi11/haven/internal/oci"
 )
 
 // InitName is argv[0] of the init process.
@@ -65,6 +67,11 @@ type Config struct {
 	// Mounts are extra folders, mounted at a different path inside (an
 	// image app's data folder at /data).
 	Mounts []Mount
+	// Scratch are folders of the image that get an empty, private,
+	// memory-backed folder owned by the app on every start (64 MiB each,
+	// counted in the app's memory limit). Their paths are resolved inside
+	// the image, so a link in the image cannot aim one at the host.
+	Scratch []string
 	// NewNet gives the copy its own network namespace (see Net); the app
 	// starts only after Proceed.
 	NewNet bool
@@ -344,8 +351,22 @@ func imageRoot(sp spec, root string) error {
 		return fmt.Errorf("proc: %w", err)
 	}
 	for _, m := range sp.Mounts {
-		if err := bindAt(m.Src, root+m.Dst, m.ReadOnly); err != nil {
+		dst, err := inImage(root, m.Dst)
+		if err == nil {
+			err = bindAt(m.Src, dst, m.ReadOnly)
+		}
+		if err != nil {
 			return err
+		}
+	}
+	for _, s := range sp.Scratch {
+		dst, err := inImage(root, s)
+		if err != nil {
+			return err
+		}
+		opts := fmt.Sprintf("mode=0755,size=64m,uid=%d,gid=%d", sp.UID, sp.GID)
+		if err := syscall.Mount("tmpfs", dst, "tmpfs", syscall.MS_NOSUID|syscall.MS_NODEV, opts); err != nil {
+			return fmt.Errorf("scratch %s: %w", s, err)
 		}
 	}
 	return enter(root)
@@ -442,4 +463,20 @@ func Supported() error {
 		return ErrUnsupported
 	}
 	return nil
+}
+
+// inImage resolves name inside an image's root as if the root were "/",
+// following links only within the image, and checks that it is a folder.
+// Mounting onto the path as written would follow a link like /var/run ->
+// /run out of the image and onto the host's own folder.
+func inImage(root, name string) (string, error) {
+	p, err := oci.SecureJoin(root, name)
+	if err != nil {
+		return "", fmt.Errorf("%s in the image: %w", name, err)
+	}
+	fi, err := os.Lstat(p)
+	if err != nil || !fi.IsDir() {
+		return "", fmt.Errorf("%s is not a folder in the image", name)
+	}
+	return p, nil
 }
