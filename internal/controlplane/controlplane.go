@@ -37,6 +37,7 @@ import (
 	"github.com/Kanchi11/haven/internal/logstore"
 	"github.com/Kanchi11/haven/internal/metrics"
 	"github.com/Kanchi11/haven/internal/oci"
+	"github.com/Kanchi11/haven/internal/scan"
 	"github.com/Kanchi11/haven/internal/store"
 	"github.com/Kanchi11/haven/internal/vault"
 )
@@ -47,6 +48,9 @@ type Config struct {
 	Store   store.Store // where state lives; nil: state.json in DataDir
 	Blobs   Blobs       // shared artifact storage (Postgres); nil: local disk only
 	Jobs    jobs.Queue  // where deploys wait for a worker; nil: in memory
+	// Vulns looks up pinned dependencies in a vulnerability database
+	// before each build; nil: not looked up (credentials are still checked).
+	Vulns *scan.OSV
 	// DeployWorkers: deploys run at once (default 2; negative: none, for tests).
 	DeployWorkers int
 	// Autoscaling: the request rate is measured over RateWindow; copies are
@@ -392,6 +396,9 @@ func (s *Server) deploy(app, id string) {
 	if err != nil {
 		s.fail(id, say, err)
 		return
+	}
+	if plan.Kind != detect.Image {
+		s.scanSource(src, say)
 	}
 	say("Detected %s app: %s", plan.Kind, plan.Reason)
 	if plan.Kind == detect.Image {
@@ -788,6 +795,7 @@ type AppInfo struct {
 	Autoscale     *store.Autoscale `json:"autoscale,omitempty"`
 	Canary        *store.Canary    `json:"canary,omitempty"`
 	CanaryPercent int              `json:"canary_percent,omitempty"` // share of requests the pending release gets now
+	Egress        []string         `json:"egress,omitempty"`         // hosts it may connect to
 	RequestRate   float64          `json:"request_rate"`             // requests per second, over the rate window
 	Instances     []InstanceInfo   `json:"instances,omitempty"`
 	Releases      []ReleaseBrief   `json:"releases,omitempty"`
@@ -845,6 +853,7 @@ func (s *Server) info(st *store.State, name string, a *store.App, withReleases b
 	info.LastActive = s.lastActive[name]
 	info.Autoscale = a.Autoscale
 	info.Canary, info.CanaryPercent = a.Canary, a.CanaryPercent
+	info.Egress = a.Egress
 	info.Unschedulable = s.unschedulable[name]
 	for _, p := range s.placements {
 		if p.app != name {
@@ -930,4 +939,37 @@ func joinArgs(argv []string) string {
 		out += a
 	}
 	return out
+}
+
+// scanSource reports credentials left in the upload and pinned
+// dependencies with known vulnerabilities, in the deploy log. It warns;
+// the deploy goes on.
+func (s *Server) scanSource(src string, say func(string, ...any)) {
+	found := scan.Secrets(src)
+	if s.cfg.Vulns != nil {
+		pkgs := scan.Pinned(src)
+		ctx, cancel := context.WithTimeout(s.ctx, 20*time.Second)
+		vulns, err := s.cfg.Vulns.Vulnerable(ctx, pkgs)
+		cancel()
+		switch {
+		case err != nil:
+			say("Vulnerability check skipped: %v", err)
+		case len(pkgs) > 0 && len(vulns) == 0:
+			say("Checked %d pinned dependencies: no known vulnerabilities", len(pkgs))
+		}
+		found = append(found, vulns...)
+	}
+	if len(found) == 0 {
+		return
+	}
+	say("Warning: %d findings before the build (the deploy continues):", len(found))
+	for _, f := range found {
+		say("  %s", f)
+	}
+	for _, f := range found {
+		if f.Kind == "secret" {
+			say("Credentials in code are readable by anyone who can read the release: move them to secrets (haven secrets set APP NAME=...) and rotate them.")
+			break
+		}
+	}
 }

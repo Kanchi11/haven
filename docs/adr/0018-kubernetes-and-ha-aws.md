@@ -20,6 +20,8 @@ Haven runs live on one EC2 machine (ADR 0013), which is cheap and inside the fre
 
 **A highly available AWS stack** (`infra/aws-ha`), to apply, test and destroy: a VPC across two zones without a NAT gateway; an Auto Scaling group whose machines each run a control plane, a router and an agent from one checksummed release; a public load balancer over the routers; an internal one whose health check passes only on the leader, so routers and agents follow it; RDS Postgres; ECR; shared keys and the database URL in Parameter Store; IMDSv2 only; security groups that let each tier reach only the next.
 
+The HA stack also has a CloudWatch dashboard (requests and errors at the load balancer, p95 latency, healthy routers and the leader, the database) and a failover demo (`infra/aws-ha/failover-demo.sh`, step by step in `infra/aws-ha/README.md`): 50 requests a second to an app with two copies while the machine leading the control plane is terminated, counting failed requests. The load generator signs its requests with a Haven token (`haven token`), which routers now accept for apps as Cloud Run accepts identity tokens: checked with the control plane, held to the same sharing rules and rate limits as a browser, and removed before the request reaches the app. For a demo without an OpenID Connect provider the stack can enable dev sign-in, which Terraform allows only when the load balancer is open to a single address.
+
 ## Consequences
 
 - Neither is running all the time. The single machine stays the live deployment; the HA stack costs money every hour it runs and is for demonstrations.

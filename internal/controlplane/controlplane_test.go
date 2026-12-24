@@ -503,3 +503,23 @@ func TestAppURLs(t *testing.T) {
 		}
 	}
 }
+
+// A deploy carrying a credential still goes live, with a warning in its log.
+func TestDeployWarnsAboutCredentials(t *testing.T) {
+	s, api := newServer(t, t.TempDir())
+	rel := deploy(t, s, api, "leaky", map[string]string{
+		"index.html": "<script>const key = 'AKIAIOSFODNN7EXAMPLE'</script>",
+	})
+	log, err := os.ReadFile(filepath.Join(s.releaseDir("leaky", rel.ID), "build.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"Warning: 1 findings", "index.html:1: AWS access key in the code", "haven secrets set"} {
+		if !strings.Contains(string(log), want) {
+			t.Errorf("log lacks %q:\n%s", want, log)
+		}
+	}
+	if strings.Contains(string(log), "IOSFODNN7EXAMPLE") {
+		t.Error("the log repeats the credential")
+	}
+}

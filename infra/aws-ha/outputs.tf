@@ -14,3 +14,16 @@ output "database" {
 output "image_repository" {
   value = aws_ecr_repository.haven.repository_url
 }
+
+output "dashboard" {
+  value = "https://${var.region}.console.aws.amazon.com/cloudwatch/home?region=${var.region}#dashboards/dashboard/${aws_cloudwatch_dashboard.haven.dashboard_name}"
+}
+
+output "group" {
+  value = aws_autoscaling_group.nodes.name
+}
+
+output "leader_target_group" {
+  description = "The internal load balancer's target group: its one healthy target is the leading control plane."
+  value       = aws_lb_target_group.cp.arn
+}

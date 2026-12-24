@@ -496,3 +496,63 @@ echo hi > /data/note && echo "data: writable"`
 		}
 	}
 }
+
+// An app with an egress allow list may reach its own proxy port, and only
+// that port, until the exception is taken away.
+func TestEgressException(t *testing.T) {
+	needRoot(t)
+	if _, err := exec.LookPath("nft"); err != nil {
+		t.Skip("no nft")
+	}
+	if err := InstallFirewall(); err != nil {
+		t.Fatal(err)
+	}
+	defer exec.Command("nft", "delete", "table", "inet", "haven").Run()
+	listen := func() int {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { ln.Close() })
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				c.Close()
+			}
+		}()
+		return ln.Addr().(*net.TCPAddr).Port
+	}
+	proxy, other := listen(), listen()
+	uid := RunUID + 12
+	probe := fmt.Sprintf(`python3 -c "
+import socket
+for port in [%d, %d]:
+    s=socket.socket(); s.settimeout(2)
+    try:
+        s.connect(('127.0.0.1',port)); print(port,'CONNECTED')
+    except Exception as e:
+        print(port,'blocked')
+"`, proxy, other)
+	e := setup(t, uid)
+	undo, err := AllowEgress(uid, proxy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, _ := run(t, e, probe)
+	if !strings.Contains(out, fmt.Sprintf("%d CONNECTED", proxy)) || !strings.Contains(out, fmt.Sprintf("%d blocked", other)) {
+		t.Fatalf("with the exception:\n%s", out)
+	}
+	// Another app may not use this app's proxy.
+	out, _ = run(t, setup(t, uid+1), probe)
+	if strings.Contains(out, "CONNECTED") {
+		t.Fatalf("another app used the proxy:\n%s", out)
+	}
+	undo()
+	out, _ = run(t, e, probe)
+	if strings.Contains(out, "CONNECTED") {
+		t.Fatalf("after taking the exception away:\n%s", out)
+	}
+}

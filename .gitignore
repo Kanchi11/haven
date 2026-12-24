@@ -14,3 +14,11 @@ coverage.*
 *.tfstate.*
 .terraform/
 *.tfplan
+
+# binaries built with go build at the root
+/haven
+/havend
+/router
+/haven-agent
+/haven-mcp-gateway
+/haven-load

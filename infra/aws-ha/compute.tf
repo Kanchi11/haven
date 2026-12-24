@@ -76,6 +76,7 @@ resource "aws_launch_template" "node" {
     release_sha = var.release_sha
     domain      = var.domain
     cp_url      = "http://${aws_lb.cp.dns_name}:8090"
+    dev_login   = var.dev_login
   }))
   tag_specifications {
     resource_type = "instance"

@@ -513,9 +513,11 @@ func (s *Server) writeAssignments(w http.ResponseWriter, name string) {
 	}
 	rels := map[string]relInfo{}
 	var apps []string
+	egressByApp := map[string][]string{}
 	s.store.View(func(st *store.State) {
-		for app := range st.Apps {
+		for app, a := range st.Apps {
 			apps = append(apps, app)
+			egressByApp[app] = a.Egress
 		}
 		for id, r := range st.Releases {
 			if r.Plan != nil {
@@ -554,7 +556,7 @@ func (s *Server) writeAssignments(w http.ResponseWriter, name string) {
 		}
 		sort.Strings(env)
 		out.Assignments = append(out.Assignments, agentapi.Assignment{ID: p.id, App: p.app, Release: p.release, Gen: p.gen,
-			Artifact: ri.artifact, Build: ri.build, Start: ri.start, Image: ri.image, Scratch: ri.scratch, Env: env, Redact: secrets, MemoryMB: p.memMB})
+			Artifact: ri.artifact, Build: ri.build, Start: ri.start, Image: ri.image, Scratch: ri.scratch, Egress: egressByApp[p.app], Env: env, Redact: secrets, MemoryMB: p.memMB})
 	}
 	sort.Slice(out.Assignments, func(i, j int) bool { return out.Assignments[i].ID < out.Assignments[j].ID })
 	writeJSON(w, http.StatusOK, out)

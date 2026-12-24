@@ -41,3 +41,18 @@ variable "domain" {
   description = "Apps are served at <app>.<domain>; point a wildcard DNS record at the load balancer."
   type        = string
 }
+
+variable "allowed_cidr" {
+  description = "Who may reach the load balancer, e.g. your own address as 203.0.113.7/32 (curl -s https://checkip.amazonaws.com)."
+  type        = string
+  validation {
+    condition     = can(cidrhost(var.allowed_cidr, 0))
+    error_message = "A CIDR block such as 203.0.113.7/32."
+  }
+}
+
+variable "dev_login" {
+  description = "Password-less sign-in, for a demo without an OpenID Connect provider. Anyone who reaches the load balancer could sign in as anyone, so it needs allowed_cidr to be a single address (/32)."
+  type        = bool
+  default     = false
+}

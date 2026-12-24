@@ -330,3 +330,49 @@ func TestSleepAndWake(t *testing.T) {
 		t.Errorf("wake: %s %s", out, errOut)
 	}
 }
+
+func TestEgressFromTheCLI(t *testing.T) {
+	c, out, errOut := newCLI(t)
+	dir := filepath.Join(t.TempDir(), "caller")
+	os.Mkdir(dir, 0o755)
+	os.WriteFile(filepath.Join(dir, "index.html"), []byte("x"), 0o644)
+	if code := c.run([]string{"deploy", dir}); code != 0 {
+		t.Fatalf("deploy: %s", errOut)
+	}
+	out.Reset()
+	if code := c.run([]string{"egress", "caller"}); code != 0 || !strings.Contains(out.String(), "makes no outgoing connections") {
+		t.Fatalf("default: %d %s %s", code, out, errOut)
+	}
+	out.Reset()
+	if code := c.run([]string{"egress", "caller", "--allow", "API.OpenAI.com, *.stripe.com"}); code != 0 ||
+		!strings.Contains(out.String(), "api.openai.com") || !strings.Contains(out.String(), "*.stripe.com") {
+		t.Fatalf("allow: %d %s %s", code, out, errOut)
+	}
+	errOut.Reset()
+	for _, bad := range []string{"169.254.169.254", "localhost", "http://x.com"} {
+		if code := c.run([]string{"egress", "caller", "--allow", bad}); code == 0 || !strings.Contains(errOut.String(), "not a host name") {
+			t.Errorf("%s: accepted (%s)", bad, errOut)
+		}
+		errOut.Reset()
+	}
+	out.Reset()
+	c.run([]string{"audit", "caller"})
+	if !strings.Contains(out.String(), "egress.allow") {
+		t.Errorf("not audited:\n%s", out)
+	}
+	out.Reset()
+	if code := c.run([]string{"egress", "caller", "--off"}); code != 0 || !strings.Contains(out.String(), "makes no outgoing connections") {
+		t.Fatalf("off: %d %s %s", code, out, errOut)
+	}
+}
+
+func TestTokenCommand(t *testing.T) {
+	c, out, errOut := newCLI(t)
+	if code := c.run([]string{"token"}); code != 0 || !strings.HasPrefix(strings.TrimSpace(out.String()), "hvn_") {
+		t.Fatalf("%d %q %s", code, out, errOut)
+	}
+	signedOut, _, errOut2 := cliFor(t, "http://127.0.0.1:1")
+	if code := signedOut.run([]string{"token"}); code == 0 || !strings.Contains(errOut2.String(), "haven login") {
+		t.Fatalf("signed out: %d %s", code, errOut2)
+	}
+}

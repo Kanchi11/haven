@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -14,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Kanchi11/haven/internal/controlplane"
 )
 
 type logEntry struct {
@@ -537,5 +540,57 @@ func (c *cli) slo(args []string) error {
 		return err
 	}
 	fmt.Fprintf(c.out, "%s: %.4g%% of requests succeed; %.4g%% answer within %g ms\n", pos[0], 100*out.SLO.Availability, 100*out.SLO.LatencyTarget, out.SLO.LatencyMS)
+	return nil
+}
+
+// egress shows or changes the hosts an app may connect to.
+func (c *cli) egress(args []string) error {
+	fs := flag.NewFlagSet("egress", flag.ContinueOnError)
+	fs.SetOutput(c.err)
+	allow := fs.String("allow", "", "comma-separated hosts the app may connect to over HTTPS, e.g. api.openai.com,*.stripe.com")
+	off := fs.Bool("off", false, "no outgoing connections (the default)")
+	rest, err := splitArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(rest) != 1 || (*allow != "" && *off) {
+		return errors.New("usage: haven egress APP [--allow host,host... | --off]")
+	}
+	app := rest[0]
+	var info controlplane.AppInfo
+	if *allow == "" && !*off {
+		resp, err := c.request(http.MethodGet, "/v1/apps/"+app, "", nil)
+		if err != nil {
+			return c.unreachable(err)
+		}
+		if err := decode(resp, &info, http.StatusOK); err != nil {
+			return err
+		}
+	} else {
+		hosts := []string{}
+		for _, h := range strings.Split(*allow, ",") {
+			if h = strings.TrimSpace(h); h != "" {
+				hosts = append(hosts, h)
+			}
+		}
+		body, _ := json.Marshal(map[string]any{"allow": hosts})
+		fmt.Fprintf(c.out, "Updating %s's copies…\n", app)
+		resp, err := c.request(http.MethodPost, "/v1/apps/"+app+"/egress", "application/json", bytes.NewReader(body))
+		if err != nil {
+			return c.unreachable(err)
+		}
+		if err := decode(resp, &info, http.StatusOK); err != nil {
+			return err
+		}
+	}
+	if len(info.Egress) == 0 {
+		fmt.Fprintf(c.out, "%s makes no outgoing connections.\n", app)
+		return nil
+	}
+	fmt.Fprintf(c.out, "%s may connect over HTTPS to:\n", app)
+	for _, h := range info.Egress {
+		fmt.Fprintf(c.out, "  %s\n", h)
+	}
+	fmt.Fprintln(c.out, "Its copies find the way in HTTPS_PROXY; anything else stays blocked.")
 	return nil
 }

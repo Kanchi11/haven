@@ -16,6 +16,7 @@ import (
 	"github.com/Kanchi11/haven/internal/jobs"
 	"github.com/Kanchi11/haven/internal/leader"
 	"github.com/Kanchi11/haven/internal/oci"
+	"github.com/Kanchi11/haven/internal/scan"
 	"github.com/Kanchi11/haven/internal/store"
 	"log/slog"
 	"net"
@@ -59,6 +60,7 @@ func main() {
 		log.Error("flags", "err", err)
 		os.Exit(2)
 	}
+	cfg.Vulns = &scan.OSV{} // api.osv.dev
 	cfg.Registry = &oci.Client{HTTP: &http.Client{Timeout: 30 * time.Second}, PlainHosts: plain}
 	if *postgres != "" {
 		err = runLeader(*listen, *postgres, *leaseTTL, cfg)

@@ -520,10 +520,30 @@ func (a *Agent) supervise(ctx context.Context, in *instance) {
 				}
 				return startFwd()
 			}
+			if len(asg.Egress) > 0 {
+				stopEgress, eerr := a.startEgress(asg, &spec, 0, nw, system)
+				if eerr != nil {
+					unlimit()
+					in.set(func(s *agentapi.InstanceStatus) { s.State, s.Error = agentapi.Failed, eerr.Error() })
+					system("cannot set up the egress allow list: %v", eerr)
+					return
+				}
+				prev := unlimit
+				unlimit = func() int { stopEgress(); return prev() }
+			}
 		} else if a.iso != nil && asg.Start != "" {
 			spec.Sandbox, err = a.iso.forRun(asg.App, dir, data)
 			if err == nil {
 				unlimit, err = a.iso.limit(spec.Sandbox, asg.ID, sandbox.Limits{MemoryMB: asg.MemoryMB, PIDs: 512})
+			}
+			if err == nil && len(asg.Egress) > 0 {
+				var stopEgress func()
+				if stopEgress, err = a.startEgress(asg, &spec, spec.Sandbox.UID, sandbox.Net{}, system); err == nil {
+					prev := unlimit
+					unlimit = func() int { stopEgress(); return prev() }
+				} else {
+					unlimit()
+				}
 			}
 			if err != nil {
 				in.set(func(s *agentapi.InstanceStatus) { s.State, s.Error = agentapi.Failed, err.Error() })

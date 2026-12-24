@@ -29,6 +29,8 @@ import (
 //	server  NAME URL                       an upstream MCP server (Streamable HTTP)
 //	pin     on|off                         pin tool definitions (default on)
 //	screen  block|warn|off                 act on suspicious descriptions (default block)
+//	screen-results block|warn|off          act on tool results that read like instructions
+//	                                       (default warn: a note is added for the model)
 //	allow   tool GLOB [when COND {and COND}] [rate N/s|N/min|N/h]
 //	deny    tool GLOB [when COND {and COND}]
 //
@@ -43,7 +45,9 @@ type Policy struct {
 	Servers map[string]string
 	Pin     bool
 	Screen  string // block, warn or off
-	Rules   []Rule
+	// ScreenResults: block, warn or off, for what tools return.
+	ScreenResults string
+	Rules         []Rule
 }
 
 // Rule is one allow or deny statement.
@@ -67,7 +71,7 @@ type Cond struct {
 
 // Parse reads a policy.
 func Parse(r io.Reader) (*Policy, error) {
-	p := &Policy{Servers: map[string]string{}, Pin: true, Screen: "block"}
+	p := &Policy{Servers: map[string]string{}, Pin: true, Screen: "block", ScreenResults: "warn"}
 	sc := bufio.NewScanner(r)
 	n := 0
 	for sc.Scan() {
@@ -120,6 +124,11 @@ func (p *Policy) statement(line int, w []string) error {
 			return fmt.Errorf("want: screen block|warn|off")
 		}
 		p.Screen = w[1]
+	case "screen-results":
+		if len(w) != 2 || (w[1] != "block" && w[1] != "warn" && w[1] != "off") {
+			return fmt.Errorf("want: screen-results block|warn|off")
+		}
+		p.ScreenResults = w[1]
 	case "allow", "deny":
 		r, err := parseRule(line, w)
 		if err != nil {
@@ -127,7 +136,7 @@ func (p *Policy) statement(line int, w []string) error {
 		}
 		p.Rules = append(p.Rules, r)
 	default:
-		return fmt.Errorf("unknown statement %q (server, pin, screen, allow, deny)", w[0])
+		return fmt.Errorf("unknown statement %q (server, pin, screen, screen-results, allow, deny)", w[0])
 	}
 	return nil
 }

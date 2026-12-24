@@ -153,6 +153,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/apps/{app}/slo", s.user(s.handleSLO))
 	mux.HandleFunc("GET /metrics", s.internal(s.handlePrometheus))
 	mux.HandleFunc("POST /v1/apps/{app}/wake", s.user(s.handleWake))
+	mux.HandleFunc("POST /v1/apps/{app}/egress", s.user(s.handleEgress))
 	return mux
 }
 

@@ -33,6 +33,8 @@ Usage:
   haven login [--dev EMAIL]             sign in (opens your browser)
   haven logout                          sign out of this machine
   haven whoami                          who you are signed in as
+  haven token                           print your API token, for scripts:
+                                        curl -H "Authorization: Bearer $(haven token)" https://APP.<domain>
   haven deploy [folder] [--name NAME]   deploy an app (default: this folder)
   haven deploy --image REF --name APP [--scratch /var/cache/x,/run]
                                         deploy a container image; --scratch gives folders
@@ -51,6 +53,7 @@ Usage:
   haven nodes                           the machines running apps
   haven sleep APP [--after 30m|never]   sleep now, or set how long idle before sleeping
   haven wake APP                        wake a sleeping app
+  haven egress APP [--allow H,H | --off] hosts the app may connect to (default: none)
   haven autoscale APP --min 1 --max 5 --target 50 | --off
                                         copies follow traffic (target: requests/s per copy)
   haven metrics APP [--window 1h]       requests, errors, latency and SLOs
@@ -125,6 +128,15 @@ func (c *cli) run(args []string) int {
 	case "version":
 		fmt.Fprintln(c.out, "haven", version.Version)
 		return 0
+	case "token":
+		tok := c.token()
+		if tok == "" {
+			err = errors.New("not signed in; run: haven login")
+		} else {
+			fmt.Fprintln(c.out, tok)
+		}
+	case "egress":
+		err = c.egress(args[1:])
 	case "mcp":
 		err = c.serveMCP(os.Stdin, os.Stdout) // an agent's MCP client talks on stdin and stdout
 	case "help", "-h", "--help":

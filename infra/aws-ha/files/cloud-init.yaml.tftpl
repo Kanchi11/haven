@@ -50,7 +50,7 @@ write_files:
       [Service]
       User=haven
       EnvironmentFile=/etc/haven/db.env
-      ExecStart=/opt/haven/current/bin/havend --listen 0.0.0.0:8090 --data /var/lib/haven/cp --domain ${domain} --public-port 80
+      ExecStart=/opt/haven/current/bin/havend --listen 0.0.0.0:8090 --data /var/lib/haven/cp --domain ${domain} --public-port 80%{ if dev_login } --dev-login%{ endif }
       Restart=always
       RestartSec=2
       NoNewPrivileges=yes
@@ -65,7 +65,7 @@ write_files:
       After=network-online.target
       [Service]
       User=haven
-      ExecStart=/opt/haven/current/bin/router --listen :8080 --admin :8081 --control-plane ${cp_url} --data /var/lib/haven/cp --domain ${domain} --public-port 80 --trust-proxy --console-dir /opt/haven/current/web
+      ExecStart=/opt/haven/current/bin/router --listen :8080 --admin :8081 --control-plane ${cp_url} --data /var/lib/haven/cp --domain ${domain} --public-port 80 --trust-proxy --console-dir /opt/haven/current/web%{ if dev_login } --dev-login%{ endif }
       Restart=always
       RestartSec=2
       NoNewPrivileges=yes

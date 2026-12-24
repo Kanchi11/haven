@@ -60,6 +60,9 @@ type App struct {
 	CanaryPercent int `json:"canary_percent,omitempty"`
 	// SLO, when set, replaces the platform's default objectives.
 	SLO *SLO `json:"slo,omitempty"`
+	// Egress lists the hosts the app may connect to, through its egress
+	// proxy (empty: none, the default).
+	Egress []string `json:"egress,omitempty"`
 }
 
 // SLO is an app's service level objectives: Availability is the share of

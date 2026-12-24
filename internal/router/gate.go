@@ -2,6 +2,8 @@ package router
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -160,6 +162,23 @@ func (g *Gate) Wrap(next http.Handler) http.Handler {
 			http.Redirect(w, r, g.url(g.loginHost(), "/logout"), http.StatusSeeOther)
 			return
 		}
+		if tok, ok := haveBearer(r); ok && app != consoleName {
+			// A program calling a private app with its person's Haven
+			// token (haven token), as Cloud Run takes an identity token.
+			email, err := g.tokenEmail(r.Context(), tok)
+			if errors.Is(err, errBadToken) {
+				http.Error(w, "the Haven token is not valid (run: haven login)", http.StatusUnauthorized)
+				return
+			}
+			if err != nil {
+				g.Log.Warn("token check failed", "err", err)
+				http.Error(w, "cannot check the token right now; try again", http.StatusServiceUnavailable)
+				return
+			}
+			r.Header.Del("Authorization") // the app never sees the person's token
+			g.serveApp(w, r, email, app, host, next)
+			return
+		}
 		email, ok := g.session(r, sessionCookie, host)
 		if !ok {
 			if strings.HasPrefix(r.URL.Path, "/api/") {
@@ -174,24 +193,70 @@ func (g *Gate) Wrap(next http.Handler) http.Handler {
 			g.Console.ServeHTTP(w, r)
 			return
 		}
-		allowed, err := g.canView(r.Context(), email, app)
-		if err != nil {
-			g.Log.Warn("permission check failed", "err", err)
-			http.Error(w, "cannot check access right now; try again", http.StatusServiceUnavailable)
-			return
-		}
-		if !allowed {
-			w.WriteHeader(http.StatusForbidden)
-			page(w, "No access", fmt.Sprintf("You are signed in as %s, but %s has not been shared with you.", email, app),
-				"Ask its owner to run: haven share "+app+" "+email, g.url(host, logoutPath), "Sign in as someone else")
-			return
-		}
-		if !g.allow(w, g.AppLimit, email+"\x00"+app) {
-			return
-		}
-		r.Header.Set(userHeader, email)
-		next.ServeHTTP(w, r)
+		g.serveApp(w, r, email, app, host, next)
 	})
+}
+
+// serveApp lets a signed-in person (or their token) through to app, if
+// it is shared with them and they are within the rate limit.
+func (g *Gate) serveApp(w http.ResponseWriter, r *http.Request, email, app, host string, next http.Handler) {
+	allowed, err := g.canView(r.Context(), email, app)
+	if err != nil {
+		g.Log.Warn("permission check failed", "err", err)
+		http.Error(w, "cannot check access right now; try again", http.StatusServiceUnavailable)
+		return
+	}
+	if !allowed {
+		w.WriteHeader(http.StatusForbidden)
+		page(w, "No access", fmt.Sprintf("You are signed in as %s, but %s has not been shared with you.", email, app),
+			"Ask its owner to run: haven share "+app+" "+email, g.url(host, logoutPath), "Sign in as someone else")
+		return
+	}
+	if !g.allow(w, g.AppLimit, email+"\x00"+app) {
+		return
+	}
+	r.Header.Set(userHeader, email)
+	next.ServeHTTP(w, r)
+}
+
+// TokenChecker is an AccessChecker that can also say whose API token a
+// token is. Without it, apps take browser sessions only.
+type TokenChecker interface {
+	TokenEmail(ctx context.Context, token string) (string, error)
+}
+
+var errBadToken = errors.New("bad token")
+
+// haveBearer returns a Haven API token sent as a bearer token. Other
+// bearer tokens are the app's business and pass through untouched.
+func haveBearer(r *http.Request) (string, bool) {
+	tok, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	return tok, ok && strings.HasPrefix(tok, "hvn_")
+}
+
+func (g *Gate) tokenEmail(ctx context.Context, tok string) (string, error) {
+	tc, ok := g.Access.(TokenChecker)
+	if !ok {
+		return "", errBadToken
+	}
+	sum := sha256.Sum256([]byte(tok))
+	key := "tok\x00" + hex.EncodeToString(sum[:])
+	if v, ok := g.cache.Load(key); ok {
+		if e := v.(tokenEntry); g.now().Before(e.expires) {
+			return e.email, nil
+		}
+	}
+	email, err := tc.TokenEmail(ctx, tok)
+	if err != nil {
+		return "", err
+	}
+	g.cache.Store(key, tokenEntry{email, g.now().Add(cacheTTL)})
+	return email, nil
+}
+
+type tokenEntry struct {
+	email   string
+	expires time.Time
 }
 
 // allow applies limiter l to key, answering 429 with Retry-After if refused.
@@ -576,6 +641,38 @@ func (c *ControlPlane) CanView(ctx context.Context, email, app string) (bool, er
 	q := url.Values{"user": {email}, "app": {app}, "perm": {"view"}}
 	err := c.do(ctx, http.MethodGet, "/v1/check?"+q.Encode(), nil, &out)
 	return out.Allowed, err
+}
+
+// TokenEmail asks the control plane whose API token tok is.
+func (c *ControlPlane) TokenEmail(ctx context.Context, tok string) (string, error) {
+	base := c.base()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/v1/whoami", nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	client := c.HTTP
+	if client == nil {
+		client = &http.Client{Timeout: 5 * time.Second}
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		if c.Endpoints != nil && endpoints.Unreachable(err) {
+			c.Endpoints.Failed(base)
+		}
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized {
+		return "", errBadToken
+	}
+	var out struct {
+		Email string `json:"email"`
+	}
+	if resp.StatusCode != http.StatusOK || json.NewDecoder(resp.Body).Decode(&out) != nil || out.Email == "" {
+		return "", fmt.Errorf("control plane: whoami: %s", resp.Status)
+	}
+	return out.Email, nil
 }
 
 // MintToken asks the control plane for an API token for email.

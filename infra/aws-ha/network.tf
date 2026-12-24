@@ -58,11 +58,17 @@ resource "aws_security_group" "edge" {
   description = "Public load balancer"
   vpc_id      = aws_vpc.main.id
   ingress {
-    description = "HTTP from anywhere"
+    description = "HTTP from the allowed addresses"
     from_port   = 80
     to_port     = 80
     protocol    = "tcp"
-    cidr_blocks = ["0.0.0.0/0"]
+    cidr_blocks = [var.allowed_cidr]
+  }
+  lifecycle {
+    precondition {
+      condition     = !var.dev_login || endswith(var.allowed_cidr, "/32")
+      error_message = "dev_login lets anyone who reaches the load balancer sign in as anyone: set allowed_cidr to your own address/32."
+    }
   }
   egress {
     from_port   = 0

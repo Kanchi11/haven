@@ -59,3 +59,6 @@ func (n Net) Setup(int) error              { return ErrUnsupported }
 func (n Net) Remove()                      {}
 func Proceed(interface{ String() string }) {}
 func Abandon(*exec.Cmd)                    {}
+
+func AllowEgress(uid, port int) (func(), error)           { return nil, ErrUnsupported }
+func AllowCopyEgress(ip string, port int) (func(), error) { return nil, ErrUnsupported }

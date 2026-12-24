@@ -49,6 +49,17 @@ func (f *fakeAccess) MintToken(_ context.Context, email string) (string, error) 
 	return "hvn_test_" + email, nil
 }
 
+// TokenEmail: tokens minted by MintToken are valid; anything else is not.
+func (f *fakeAccess) TokenEmail(_ context.Context, tok string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	if email, ok := strings.CutPrefix(tok, "hvn_test_"); ok {
+		return email, nil
+	}
+	return "", errBadToken
+}
+
 func (f *fakeAccess) set(email, app string, ok bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -492,5 +503,71 @@ func TestClientIPBehindProxy(t *testing.T) {
 		if got := clientIP(c.r, c.trust); got != c.want {
 			t.Errorf("case %d: %q, want %q", i, got, c.want)
 		}
+	}
+}
+
+// A program calls a private app with its person's Haven token.
+func TestBearerTokenForApps(t *testing.T) {
+	env := newGate(t, nil)
+	env.access.set("kay@example.com", "notes", true)
+	c := env.browser(t)
+	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	call := func(tok, host string) (int, string) {
+		req, _ := http.NewRequest(http.MethodGet, env.u(host, "/data"), nil)
+		if tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+		resp, err := c.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(b)
+	}
+	if code, body := call("hvn_test_kay@example.com", "notes.localhost"); code != 200 || !strings.Contains(body, "user=kay@example.com") {
+		t.Fatalf("own token: %d %s", code, body)
+	}
+	if code, _ := call("hvn_test_sam@example.com", "notes.localhost"); code != 403 {
+		t.Fatalf("someone the app is not shared with: %d", code)
+	}
+	if code, _ := call("hvn_forged", "notes.localhost"); code != 401 {
+		t.Fatalf("bad token: %d", code)
+	}
+	if code, _ := call("hvn_test_kay@example.com", "console.localhost"); code != http.StatusFound {
+		t.Fatalf("a token reached the console: %d", code)
+	}
+	// Not a Haven token: the app's own business, so the login wall stays.
+	if code, _ := call("someone-elses-token", "notes.localhost"); code != http.StatusFound {
+		t.Fatalf("other bearer: %d", code)
+	}
+	// Checks are cached: ten calls, one token lookup and one permission check.
+	env.access.mu.Lock()
+	env.access.calls = 0
+	env.access.mu.Unlock()
+	env.gate.ForgetAccess()
+	for range 10 {
+		call("hvn_test_kay@example.com", "notes.localhost")
+	}
+	env.access.mu.Lock()
+	n := env.access.calls
+	env.access.mu.Unlock()
+	if n != 2 {
+		t.Errorf("%d lookups for 10 calls", n)
+	}
+}
+
+// The app never sees the caller's Haven token.
+func TestBearerTokenIsStripped(t *testing.T) {
+	var got string
+	gate := &Gate{Key: []byte(strings.Repeat("k", 32)), Domain: "localhost", Port: 80, Access: &fakeAccess{viewers: map[string]bool{"kay@example.com/notes": true}},
+		Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	h := gate.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { got = r.Header.Get("Authorization") }))
+	req := httptest.NewRequest(http.MethodGet, "http://notes.localhost/", nil)
+	req.Header.Set("Authorization", "Bearer hvn_test_kay@example.com")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != 200 || got != "" {
+		t.Fatalf("%d, app saw %q", w.Code, got)
 	}
 }

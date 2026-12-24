@@ -41,12 +41,76 @@ draws down free-plan credits).
 
 Plain HTTP only: TLS at an ALB needs an ACM certificate for your domain.
 
-## Use
+## Run the failover demo
+
+About an hour at the terminal, a few dollars of free-plan credits, and
+everything is destroyed at the end. Run from the repository root on your
+Mac, with your AWS credentials loaded as for `infra/aws`:
 
 ```sh
-cd infra/aws-ha
-terraform init
-terraform apply -var release_bucket=haven-releases-<account> -var release_sha=<sha> -var domain=<your domain>
-# point *.<domain> at the url output, test, then:
-terraform destroy
+eval "$(aws configure export-credentials --profile haven --format env)"
 ```
+
+**1. Build the tools and pick the release** (any commit on `main` whose
+Deploy run went green has its release in the bucket):
+
+```sh
+make build
+go build -o bin/haven-load ./cmd/haven-load
+SHA=$(git rev-parse origin/main)
+ME="$(curl -s https://checkip.amazonaws.com)/32"
+```
+
+**2. Create the stack** with a placeholder domain; the load balancer's
+address is needed for the real one.
+
+```sh
+terraform -chdir=infra/aws-ha init
+terraform -chdir=infra/aws-ha apply -var release_bucket=haven-releases-645299810603 \
+  -var release_sha=$SHA -var allowed_cidr=$ME -var dev_login=true -var domain=pending.invalid
+```
+
+**3. Give it a domain.** sslip.io turns an address into a name, so take one
+of the load balancer's addresses and apply again; the group replaces its
+machines with ones that know the domain (about 10 minutes).
+
+```sh
+IP=$(dig +short $(terraform -chdir=infra/aws-ha output -raw url) | head -1)
+DOMAIN="$(echo $IP | tr . -).sslip.io"
+terraform -chdir=infra/aws-ha apply -var release_bucket=haven-releases-645299810603 \
+  -var release_sha=$SHA -var allowed_cidr=$ME -var dev_login=true -var domain=$DOMAIN
+```
+
+**4. Sign in and deploy two copies of an app** (dev sign-in: any email;
+only your address can reach the load balancer):
+
+```sh
+export HAVEN_SERVER=http://api.$DOMAIN HAVEN_LOGIN_URL=http://login.$DOMAIN
+./bin/haven login
+./bin/haven deploy examples/notes --name notes
+./bin/haven scale notes 2
+./bin/haven nodes
+```
+
+`haven nodes` should list two machines, one copy each.
+
+**5. Run the demo.** Open the dashboard (`terraform -chdir=infra/aws-ha
+output dashboard`) in a browser, then:
+
+```sh
+DOMAIN=$DOMAIN infra/aws-ha/failover-demo.sh
+```
+
+It sends 50 requests a second for three minutes, terminates the machine
+leading the control plane after 40 seconds, and prints how many requests
+failed. The Auto Scaling group starts a replacement on its own.
+
+**6. Destroy everything**, and check it is gone:
+
+```sh
+terraform -chdir=infra/aws-ha destroy -var release_bucket=haven-releases-645299810603 \
+  -var release_sha=$SHA -var allowed_cidr=$ME -var dev_login=true -var domain=$DOMAIN
+```
+
+The load balancer's address can change while the stack runs (rarely, in an
+afternoon). If the names stop answering, repeat step 3.

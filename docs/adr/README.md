@@ -22,5 +22,6 @@ Each significant decision gets a short record: the context, the options consider
 | [0016](0016-deploy-queue-and-edge-cache.md) | A durable deploy queue, and a cache at the edge | accepted |
 | [0017](0017-mcp-gateway.md) | An MCP gateway with a policy language | accepted |
 | [0018](0018-kubernetes-and-ha-aws.md) | Kubernetes, and a highly available AWS stack | accepted |
+| [0019](0019-egress-allow-lists-and-scans.md) | Egress allow lists, pre-deploy scans and fuzzing | accepted |
 
 Template: copy `0001`, keep the headings (Context, Options, Decision, Consequences).

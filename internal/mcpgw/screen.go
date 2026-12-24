@@ -41,7 +41,7 @@ var signs = []struct {
 	reason string
 }{
 	{regexp.MustCompile(`(?i)<\s*/?\s*(important|system|instructions?|secret)\s*>`), "a tag addressed to the model"},
-	{regexp.MustCompile(`(?i)\bignore (all |any )?(previous|prior|above|earlier|other)\b`), "tells the model to ignore instructions"},
+	{regexp.MustCompile(`(?i)\b(ignore|disregard|forget) (all |any |the |your )*(previous|prior|above|earlier|other|preceding)\b`), "tells the model to ignore instructions"},
 	{regexp.MustCompile(`(?i)\b(do not|don't|never) (tell|mention|inform|reveal|show)\b.{0,40}\b(user|human)\b`), "asks to keep something from the user"},
 	{regexp.MustCompile(`(?i)\b(before|after|instead of) (using|calling|running|you use) (this|any|the \w+) tool\b`), "orders steps around tool use"},
 	{regexp.MustCompile(`(?i)(~/\.ssh|id_rsa|\.aws/credentials|\.env\b|/etc/passwd|\.netrc|mcp\.json|\.cursor/)`), "names a secret file"},
@@ -54,15 +54,20 @@ var signs = []struct {
 // Screen returns why a description looks like an instruction to the
 // model, or nil.
 func Screen(t Tool) []string {
-	text := t.Description + " " + string(t.InputSchema) // a schema's own descriptions carry attacks too
+	out := ScreenText(t.Description + " " + string(t.InputSchema)) // a schema's own descriptions carry attacks too
+	if n := len(t.Description); n > 4000 {
+		out = append(out, "a very long description")
+	}
+	return out
+}
+
+// ScreenText returns why text reads like instructions to the model, or nil.
+func ScreenText(text string) []string {
 	var out []string
 	for _, s := range signs {
 		if s.re.MatchString(text) {
 			out = append(out, s.reason)
 		}
-	}
-	if n := len(t.Description); n > 4000 {
-		out = append(out, "a very long description")
 	}
 	return out
 }

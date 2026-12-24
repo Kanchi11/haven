@@ -33,6 +33,11 @@ func Ruleset() string {
 		type ipv6_addr; flags interval
 		elements = { ::1, fc00::/7, fe80::/10 }
 	}
+	# egress allow lists: each app copy that has one may reach its own
+	# proxy (package egress) and nothing else; the agent adds and removes
+	# these as copies start and stop
+	set egress_uid { typeof meta skuid . tcp dport; }
+	set egress_copy { typeof ip saddr . tcp dport; }
 	chain out {
 		type filter hook output priority 0; policy accept;
 		meta skuid { ` + run + `, ` + build + ` } ct state established,related accept
@@ -41,7 +46,8 @@ func Ruleset() string {
 		meta skuid ` + build + ` ip daddr @private4 reject with icmpx type admin-prohibited
 		meta skuid ` + build + ` ip6 daddr @private6 reject with icmpx type admin-prohibited
 		meta skuid ` + build + ` accept
-		# running apps: no outgoing connections at all
+		# running apps: no outgoing connections, but their own egress proxy
+		ip daddr 127.0.0.1 meta skuid . tcp dport @egress_uid accept
 		meta skuid ` + run + ` meta l4proto tcp reject with tcp reset
 		meta skuid ` + run + ` reject with icmpx type admin-prohibited
 	}
@@ -50,6 +56,7 @@ func Ruleset() string {
 	chain copies_in {
 		type filter hook input priority 0; policy accept;
 		iifname "hv*" ct state established,related accept
+		iifname "hv*" ip saddr . tcp dport @egress_copy accept
 		iifname "hv*" drop
 	}
 	chain copies_fwd {
@@ -73,4 +80,25 @@ func InstallFirewall() error {
 		return fmt.Errorf("nft: %v: %s", err, strings.TrimSpace(out.String()))
 	}
 	return nil
+}
+
+// AllowEgress lets the app running as uid connect to its egress proxy on
+// 127.0.0.1:port; the returned function takes that away again.
+func AllowEgress(uid, port int) (func(), error) {
+	el := fmt.Sprintf("{ %d . %d }", uid, port)
+	return setElement("egress_uid", el)
+}
+
+// AllowCopyEgress lets the copy with its own network at ip connect to its
+// egress proxy on the host side of its link, on port.
+func AllowCopyEgress(ip string, port int) (func(), error) {
+	el := fmt.Sprintf("{ %s . %d }", ip, port)
+	return setElement("egress_copy", el)
+}
+
+func setElement(set, el string) (func(), error) {
+	if out, err := exec.Command("nft", "add", "element", "inet", "haven", set, el).CombinedOutput(); err != nil {
+		return nil, fmt.Errorf("nft: %v: %s", err, strings.TrimSpace(string(out)))
+	}
+	return func() { exec.Command("nft", "delete", "element", "inet", "haven", set, el).Run() }, nil
 }
